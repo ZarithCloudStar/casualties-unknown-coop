@@ -226,7 +226,9 @@ internal static class Ending_KeepResultPatch {
     static bool Prefix(PlayerCamera __instance, out bool __state) {
         __state = __instance.didDeathScreen;
         if (EndingFlow.SettlementLocked) return false;
-        if (!Net.IsClient || !Util.GameIsFull()) return true;
+        // Net.Type defaults to Client before a transport exists. In singleplayer
+        // that must not suppress vanilla HandleDeathScreen (self-destruct/ECG).
+        if (!Net.IsRunning || !Net.IsClient || !Util.GameIsFull()) return true;
 
         var local = ScavPlayer.LocalPlayer?.body;
         // Vanilla reads the camera body, which can be a spectator target or a loading body.

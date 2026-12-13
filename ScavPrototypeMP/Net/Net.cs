@@ -985,6 +985,9 @@ public static class Net {
         if (Util.GameIsFull() && (LoadReconnect.Detached || LoadReconnect.HoldClientSimulation ||
             ClientStartupMessages.TryDefer(delivery, data))) return;
 #endif
+        // Singleplayer has no client transport/peer. Several mod hooks still run
+        // while warming up and used to dereference a missing CLIENT_PEER here.
+        if (!IsRunning || Transport == null || !IsConnected) return;
 #if !RELEASE
         Con.ConFailIfNotConnected();
         {
@@ -1083,6 +1086,7 @@ public class TransportLiteNetLib : NetTransportBase, INetEventListener {
         }
     }
     public void Client_Send(in DeliveryMethod delivery, in ReadOnlySpan<byte> writer) {
+        if (CLIENT_PEER == null) return;
         CLIENT_PEER.Send(writer,delivery);
     }
 

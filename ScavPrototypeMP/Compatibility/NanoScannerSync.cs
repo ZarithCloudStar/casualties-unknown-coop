@@ -182,7 +182,10 @@ internal static class NanoScannerSync
 
     internal static void RequestState()
     {
-        if (!Net.IsClient || Net.IsServer) return;
+        // Net.Type defaults to Client before any transport exists. In singleplayer
+        // that made this path believe it was a connected client and Client_Send
+        // dereferenced the missing P2P peer while opening the craft screen.
+        if (!Net.IsRunning || !Net.IsConnected || !Net.IsClient || Net.IsServer) return;
         Net.Client_Send(DeliveryMethod.ReliableOrdered,
             Net.CreateWriter(PortMsgId.SERVER_RequestNanoScannerState));
     }

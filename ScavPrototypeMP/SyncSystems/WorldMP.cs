@@ -592,6 +592,12 @@ public class WorldMP : CasualtiesTogetherSingleton {
 
 
     static internal IEnumerator Patched_WorldPlacePlayer() {
+        if (!Net.IsRunning) {
+            // Singleplayer must use vanilla spawn placement; multiplayer snapshot or
+            // stale layer state must never skip it and leave the body at the center.
+            yield return WorldGeneration_WorldPlacePlayer_MultiplayerPatch.WorldPlacePlayer(world);
+            yield break;
+        }
 #if FULLGAME
         if (WorldSnapshotTransfer.Failed) yield break;
         if (Net.IsServer && WorldSnapshotTransfer.SnapshotMode && !WorldSnapshotTransfer.Applied) {

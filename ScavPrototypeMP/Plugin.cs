@@ -1261,6 +1261,9 @@ namespace Together {
             if (stepCapEnabled && SUCCESFULLY_INITIALIZED)
                 CapPhysicsCatchUp();
             SessionLog.Heartbeat();
+#if DIAG_SELFDESTRUCT
+            SelfDestructDiagnostics.Tick();
+#endif
             if (SUCCESFULLY_INITIALIZED) TrustPermissions.Tick();
             FrameBuckets.NoteFrame(Time.unscaledDeltaTime);
             long tick = FrameBuckets.Start();

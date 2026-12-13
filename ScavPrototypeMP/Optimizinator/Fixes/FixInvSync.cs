@@ -145,7 +145,9 @@ internal static class FixInvSync
 	// Clients wait for the world and the parent to arrive.
 	internal static void Tick()
 	{
-		if (Net.IsServer || _apply == null)
+		// Singleplayer has no client to repair; running the client reseat path
+		// detaches worn bags from their body/container transform.
+		if (!Net.IsRunning || Net.IsServer || _apply == null)
 			return;
 		if (!InGame())
 		{
@@ -269,7 +271,7 @@ internal static class FixInvSync
 	// server and the retry tick still run stock.
 	internal static bool KeepHeld(SyncInfo __instance)
 	{
-		if (_ticking || Net.IsServer || __instance == null || __instance.go == null)
+		if (!Net.IsRunning || _ticking || Net.IsServer || __instance == null || __instance.go == null)
 			return true;
 		if (!InGame())
 			return false;
@@ -290,7 +292,7 @@ internal static class FixInvSync
 	// a missing target is not a failure. it stays queued with no deadline.
 	internal static void AfterApply(SyncInfo __instance)
 	{
-		if (_ticking || Net.IsServer || __instance == null || __instance.go == null || __instance.item == null || _apply == null)
+		if (!Net.IsRunning || _ticking || Net.IsServer || __instance == null || __instance.go == null || __instance.item == null || _apply == null)
 			return;
 		int id = __instance.item.GetInstanceID();
 		if (InGame() && (__instance.container_data1.Value == 0 || Placed(__instance)))
@@ -309,6 +311,10 @@ internal static class FixInvSync
 	// prefix on SafeUnloadItem. false skips it when the info names no container. that call returns before it moves anything, but it still allocates.
 	internal static bool SkipLoose(object ici)
 	{
+		// In singleplayer always run stock SafeUnloadItem; the multiplayer
+		// "loose item" shortcut can leave a worn container unloaded.
+		if (!Net.IsRunning)
+			return false;
 		if (ici == null || HasContainer(ici))
 			return true;
 		return false;

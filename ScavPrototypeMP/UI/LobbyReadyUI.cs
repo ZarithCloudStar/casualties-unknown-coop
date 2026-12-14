@@ -54,7 +54,7 @@ internal static class LobbyReadyUI {
             : "";
         GUI.enabled = previous && canStart && hasSaveNow;
         if (GUILayout.Button(new GUIContent(transferred ? LobbyHostTransfer.ResumeLabel : Text("continue_adventure", "Continue adventure"), continueTip), GUILayout.Height(height))) {
-            PreRunScript.instance?.LoadRun();
+            PreRunScript.instance?.LoadRun("", 0);
         }
         GUI.enabled = previous;
     }

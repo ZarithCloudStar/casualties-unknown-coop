@@ -1,4 +1,5 @@
-using Together;
+using CuSave.Contracts;
+using CuSave.Runtime;
 using System;
 using System.IO;
 using System.Linq;
@@ -20,7 +21,7 @@ static class Program {
         try { action(); } catch { threw = true; }
         Check(threw, name);
     }
-    static SaveSlotStore.Meta Meta(string name) => new() { name = name, layer = 3, playerCount = 2,
+    static SlotMeta Meta(string name) => new() { name = name, layer = 3, playerCount = 2,
         hostName = "测试主机", savedAtUnix = 1234567890, modVersion = "测试版本", buildTag = "测试构建" };
     static void Write(string dir, string content) {
         Directory.CreateDirectory(dir);
@@ -126,16 +127,18 @@ static class Program {
         // world or calling any game lifecycle method. Dependencies are read-only.
         AppDomain.CurrentDomain.AssemblyResolve += (_, request) => {
             string name = new AssemblyName(request.Name).Name + ".dll";
-            foreach (string dir in new[] { Path.GetDirectoryName(plugin), @"F:\cu-port\CU_Fullgame\CasualtiesUnknown_Data\Managed", @"F:\cu-port\CU_Fullgame\BepInEx\core" }) {
+            foreach (string dir in new[] { Path.GetDirectoryName(plugin), Path.GetFullPath("libs/dlls"), Path.GetFullPath("libs/dlls/CUCoreLib"), @"F:\cu-port\CU_102_B\CasualtiesUnknown_Data\Managed", @"F:\cu-port\CU_102_B\BepInEx\core" }) {
                 string file = Path.Combine(dir, name);
                 if (File.Exists(file)) return Assembly.LoadFrom(file);
             }
             return null;
         };
         var assembly = Assembly.LoadFrom(Path.GetFullPath(plugin));
-        var validate = assembly.GetType("Together.SaveSlots", true).GetMethod("Validate", BindingFlags.NonPublic | BindingFlags.Static);
+        var validate = assembly.GetType("Together.SaveSlots", true).GetMethod("ValidateCore", BindingFlags.NonPublic | BindingFlags.Static);
+        string warning = null;
+        Action<string> warn = value => warning = value;
         void Validate(string folder) {
-            try { validate.Invoke(null, new object[] { folder }); }
+            try { validate.Invoke(null, new object[] { folder, warn }); }
             catch (TargetInvocationException ex) { throw ex.InnerException; }
         }
         Validate(fixture);
@@ -156,6 +159,10 @@ static class Program {
         var header = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(rules));
         header["SAVEID"] = -1;
         File.WriteAllText(rules, header.ToString());
-        Throws(() => Validate(real.Working), "production preflight rejects mismatched host/rules identity");
+        Validate(real.Working);
+        Check(warning != null && warning.Contains("SAVEID"), "legacy mixed SAVEID emits a compatibility warning");
+        header.Remove("LEVEL");
+        File.WriteAllText(rules, header.ToString());
+        Throws(() => Validate(real.Working), "production preflight rejects a missing level flag");
     }
 }

@@ -1522,6 +1522,12 @@ if (JoinSpawnProtection.BlocksDamage(limb?.body)) return;
 if (limb == null) {
 return;
 }
+// 1.1: a prosthetic limb shatters ground glass without causing a glass wound.
+if (limb.prostheticInfo.hasProsthetic) {
+limb.skinHealth -= 10f;
+Sound.Play("glass", limb.transform.position);
+return;
+}
 limb.skinHealth -= Random.Range(25f, 40f);
 limb.muscleHealth -= 20f;
 limb.bleedAmount += Random.Range(5f, 20f);
@@ -1550,7 +1556,7 @@ FinishGlass(si.go != null ? si.go.GetComponentInChildren<GroundGlass>(true) : nu
 } else glassGone.Add(id.id);
 if (!fresh || mask == 0) return true;
 } else if (!TakeWindow(KindGlass, nb.netId, nb.netId, false, GlassWindow)) return false;
-Each(nb.body, mask, limb => { if (limb != null && !limb.hasShrapnel) ApplyGlassLimb(limb); });
+Each(nb.body, mask, limb => { if (limb != null && (!limb.hasShrapnel || limb.prostheticInfo.hasProsthetic)) ApplyGlassLimb(limb); });
 Publish(nb);
 return true;
 }

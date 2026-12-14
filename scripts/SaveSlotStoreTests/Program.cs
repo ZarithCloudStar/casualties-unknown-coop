@@ -1,4 +1,5 @@
-using Together;
+using CuSave.Contracts;
+using CuSave.Runtime;
 using System;
 using System.IO;
 using System.Linq;
@@ -20,7 +21,7 @@ static class Program {
         try { action(); } catch { threw = true; }
         Check(threw, name);
     }
-    static SaveSlotStore.Meta Meta(string name) => new() { name = name, layer = 3, playerCount = 2,
+    static SlotMeta Meta(string name) => new() { name = name, layer = 3, playerCount = 2,
         hostName = "测试主机", savedAtUnix = 1234567890, modVersion = "测试版本", buildTag = "测试构建" };
     static void Write(string dir, string content) {
         Directory.CreateDirectory(dir);
@@ -106,6 +107,7 @@ static class Program {
         Throws(() => failedMigration.Migrate(_ => Meta("失败"), _ => throw new IOException("migration failure")), "migration failure propagates to logged startup guard");
         Check(!failedMigration.HasAny && Hash(broken).Replace(".slot-writer.lock:" + Convert.ToHexString(SHA256.HashData(Array.Empty<byte>())) + ";", "") == beforeMigration, "migration failure preserves original files");
         Check(failedMigration.Migrate(_ => Meta("重试"), _ => {}), "migration retries after failure");
+        VerifyOwnership(root);
         var readerErrors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
         using var stop = new CancellationTokenSource();
         var reader = Task.Run(() => {
@@ -121,23 +123,163 @@ static class Program {
         if (args.Length >= 3) CheckProductionPreflight(root, args[1], args[2]);
         Console.WriteLine($"ALL {passed} CHECKS PASSED; isolated files: {root}");
     }
+    sealed class Fake : ICuSaveService, ISinglePlayerSlots, ISlotPicker {
+        public int ApiMajor { get; set; } = 1;
+        public SaveCapabilities Capabilities { get; set; } = SaveCapabilities.Required;
+        public ISinglePlayerSlots Single => this;
+        public ISlotPicker Picker => this;
+        public ISlotStore OpenMultiplayerStore(string root) => throw new NotSupportedException();
+        public bool HasSave => false;
+        public bool LoadPrepared => false;
+        public bool Writing => false;
+        public string ReadPath => "";
+        public string WritePath => "";
+        public bool IsOpen => false;
+        public bool IsTransferOpen => false;
+        public void NewRun() { }
+        public void MenuStarted() { }
+        public bool BeforeLoadRun() => false;
+        public bool BeforeExit() => false;
+        public bool BeforeSaveGame() => false;
+        public void SaveCurrentLayer() { }
+        public void RefreshPreview() { }
+        public void Open(SlotPage p, Action<int,string> action) { }
+        public void ShowError(bool single, string message) { }
+        public void Tick() { }
+        public void Draw() { }
+    }
+    static void VerifyOwnership(string root) {
+        var data = new Newtonsoft.Json.Linq.JObject {
+            ["biome"] = 3, ["character"] = 2, ["runTime"] = 3661.25,
+            ["items"] = new Newtonsoft.Json.Linq.JArray(), ["body"] = new Newtonsoft.Json.Linq.JObject()
+        };
+        var preview = new SavePreview(data);
+        Check(preview.Layer == 3 && preview.Character == 2 && preview.Elapsed == "01:01:01", "slot preview");
+        data["character"] = 99;
+        Check(new SavePreview(data).Character == 0, "invalid legacy character fallback");
+        data.Remove("items");
+        Throws(() => { _ = new SavePreview(data); }, "incomplete preview rejected");
+        var mock = new Fake();
+        var providers = new ProviderSlot();
+        Check(!providers.Attach(null, true) && !providers.Attach(mock, false), "missing host or not ready");
+        Check(!providers.Attach(new Fake { ApiMajor = 2 }, true), "incompatible major");
+        Check(!providers.Attach(new Fake { Capabilities = SaveCapabilities.SinglePlayer }, true), "missing capabilities");
+        Check(providers.Attach(mock, true) && !providers.Attach(mock, true), "exactly one owner");
+        Check(ReferenceEquals(mock, providers.Get(() => throw new Exception())), "external provider wins");
+        var fallback = new ProviderSlot();
+        fallback.Get(() => mock);
+        Check(!fallback.Attach(new Fake(), true), "late registration cannot replace active owner");
+        var id = new SaveOperationId(Guid.NewGuid());
+        string profile = Path.Combine(root, "mp_dedicated", "profile-default", "mp_save");
+        SaveContext Context(SaveRole role) => new(role, Guid.NewGuid(), 5, true, false, "test", "test", profile);
+        var context = Context(SaveRole.Dedicated);
+        var store = new SaveSlotStore(profile, true, () => context);
+        SaveRequest Request() => new(id, SaveKind.DedicatedStop, context, 1, Meta("专服"));
+        var original = Request();
+        Check(!SavePolicy.CanWrite(original, Context(SaveRole.Client)), "client denied");
+        Check(!SavePolicy.CanWrite(original, Context(SaveRole.Host)), "host cannot complete another session");
+        ISaveTransaction prior = null;
+        store.Publish(original, tx => {
+            prior = tx;
+            Write(tx.DirectoryPath, "stable");
+            tx.Commit();
+        });
+        Throws(() => prior.Commit(), "closed transaction cannot vote again");
+        Check(Path.GetDirectoryName(store.Working) == profile, "dedicated path stays inside profile");
+        string current = store.Read(1).generation;
+        Throws(() => store.Publish(Request(), tx => tx.Rollback()), "rollback vote");
+        Throws(() => store.Publish(Request(), tx => Write(tx.DirectoryPath, "no vote")), "missing commit vote");
+        Throws(() => store.Publish(Request(), tx => {
+            Write(tx.DirectoryPath, "stale"); tx.Commit(); context = Context(SaveRole.Dedicated);
+        }), "reject stale session before publication");
+        Throws(() => store.Publish(Request(), tx => store.Publish(Request(), nested => nested.Commit())), "reentrant transaction");
+        Check(store.Read(1).generation == current, "old generation survives aborted writes");
+        string source = Path.Combine(root, "handoff");
+        Write(source, "transfer");
+        context = Context(SaveRole.Client);
+        Throws(() => store.PublishTransfer(1, Meta("客户端"), source, _ => {}), "client cannot commit a received handoff");
+        context = Context(SaveRole.Host);
+        Throws(() => store.PublishTransfer(1, Meta("换房"), source, _ => context = Context(SaveRole.Host)), "changed transfer session");
+        Check(store.Read(1).generation == current, "rejected handoff keeps prior generation");
+        var undo = store.PublishTransfer(1, Meta("接收"), source, _ => {});
+        Check(store.Read(1).generation != current, "handoff published");
+        undo();
+        Check(store.Read(1).generation == current, "handoff restored prior head");
+        var second = store.PublishTransfer(1, Meta("接收2"), source, _ => {});
+        store.PublishTransfer(1, Meta("接收3"), source, _ => {});
+        Throws(second, "stale rollback cannot overwrite another committed handoff");
+        string vanilla = Path.Combine(root, "save.sv");
+        File.WriteAllText(vanilla, "legacy");
+        var solo = new SaveSlotStore(Path.Combine(root, "sp_save"), false);
+        Check(solo.CopySoloLegacy(vanilla, Meta("旧档"), _ => {}), "copy legacy solo");
+        Check(!solo.CopySoloLegacy(vanilla, Meta("重复"), _ => {}), "one import");
+        Check(File.ReadAllText(vanilla) == "legacy" && solo.ReadActive() == 1, "original untouched");
+        solo.PrepareLoad(1, _ => {});
+        Check(File.ReadAllText(Path.Combine(solo.Working, "save.sv")) == "legacy", "working copy prepared");
+        solo.ResetWorking();
+        Check(!Directory.Exists(solo.Working) && File.Exists(Path.Combine(solo.Data(1), "save.sv")), "new run retains published slot");
+        var normal = new SaveContext(SaveRole.Solo, Guid.NewGuid(), 22, true, false, "1", "s", Path.Combine(root, "sp_save"));
+        var next = new SaveRequest(new SaveOperationId(Guid.NewGuid()), SaveKind.Single, normal, 5, Meta("五"));
+        Check(SavePolicy.CanWrite(next, normal), "solo can write");
+        Check(!SavePolicy.CanWrite(next, new SaveContext(SaveRole.Solo, normal.SessionId, 22, true, true,
+            "1", "s", normal.Root)), "tutorial / debug world is protected");
+        Check(!SavePolicy.CanWrite(next, new SaveContext(SaveRole.Solo, normal.SessionId, 22, false, false,
+            "1", "s", normal.Root)), "world transition denied");
+        var sp = new SaveSlotStore(normal.Root, false, () => normal);
+        sp.Publish(next, tx => { WriteSp(tx.DirectoryPath, "SP5"); tx.Commit(); });
+        Check(File.ReadAllText(Path.Combine(sp.Data(5), "save.sv")) == "SP5", "transaction uses the selected fifth slot");
+        string lastHead = sp.Read(5).generation;
+        Throws(() => sp.Publish(next, tx => { WriteSp(tx.DirectoryPath, "bad"); tx.Commit(); throw new IOException(); }),
+            "exception after vote aborts publication");
+        Check(sp.Read(5).generation == lastHead, "rollback preserves last head");
+        sp.Publish(next, tx => { WriteSp(tx.DirectoryPath, "SP5-v2"); tx.Commit(); });
+        var pointer = Path.Combine(Path.GetDirectoryName(sp.Data(5)), "current.previous.json");
+        Check(Newtonsoft.Json.JsonConvert.DeserializeObject<SlotHead>(File.ReadAllText(pointer)).generation == lastHead &&
+            File.Exists(Path.Combine(Path.GetDirectoryName(pointer), lastHead, "save.sv")), "recoverable prior head and data");
+        Throws(() => sp.Publish(next, tx => { tx.Commit(); tx.Commit(); }), "double commit rejected");
+        Throws(() => store.Publish(next, tx => tx.Commit()), "SP never writes MP");
+    }
     static void CheckProductionPreflight(string root, string plugin, string fixture) {
         // Execute only the built DLL's disk preflight, without creating a Unity
         // world or calling any game lifecycle method. Dependencies are read-only.
         AppDomain.CurrentDomain.AssemblyResolve += (_, request) => {
             string name = new AssemblyName(request.Name).Name + ".dll";
-            foreach (string dir in new[] { Path.GetDirectoryName(plugin), @"F:\cu-port\CU_Fullgame\CasualtiesUnknown_Data\Managed", @"F:\cu-port\CU_Fullgame\BepInEx\core" }) {
+            foreach (string dir in new[] { Path.GetDirectoryName(plugin), Path.GetFullPath("libs/dlls"), Path.GetFullPath("libs/dlls/CUCoreLib"), @"F:\cu-port\CU_102_B\CasualtiesUnknown_Data\Managed", @"F:\cu-port\CU_102_B\BepInEx\core" }) {
                 string file = Path.Combine(dir, name);
                 if (File.Exists(file)) return Assembly.LoadFrom(file);
             }
             return null;
         };
         var assembly = Assembly.LoadFrom(Path.GetFullPath(plugin));
-        var validate = assembly.GetType("Together.SaveSlots", true).GetMethod("Validate", BindingFlags.NonPublic | BindingFlags.Static);
+        var validate = assembly.GetType("Together.SaveSlots", true).GetMethod("ValidateCore", BindingFlags.NonPublic | BindingFlags.Static);
+        string warning = null;
+        Action<string> warn = value => warning = value;
         void Validate(string folder) {
-            try { validate.Invoke(null, new object[] { folder }); }
+            try { validate.Invoke(null, new object[] { folder, warn }); }
             catch (TargetInvocationException ex) { throw ex.InnerException; }
         }
+        var dir = Path.GetDirectoryName(Path.GetFullPath(plugin));
+        var pluginAssembly = Assembly.LoadFrom(Path.Combine(dir, "CuSave.dll"));
+        Check(!pluginAssembly.GetReferencedAssemblies().Any(a => a.Name == "CasualtiesMP" || a.Name.StartsWith("LiteEntity")),
+            "standalone DLL loads without a Coop reference");
+        var saved = pluginAssembly.GetType("CuSave.Runtime.SinglePlayer", true)
+            .GetMethod("ValidateFile", BindingFlags.NonPublic | BindingFlags.Static);
+        string spPath = Path.GetFullPath("build/ui-fix-regression/build/evidence/codex-ui-fix4/core/sp-A/slots/slot1");
+        string gen = (string)Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(Path.Combine(spPath, "current.json")))["generation"];
+        string originalSp = Path.Combine(spPath, gen, "save.sv");
+        var bytes = File.ReadAllBytes(originalSp);
+        void ValidateSp(string folder) {
+            var parsed = (Newtonsoft.Json.Linq.JObject)saved.Invoke(null, new object[] { Path.Combine(folder, "save.sv") });
+            var preview = new SavePreview(parsed);
+            Check(preview.Layer == 1 && preview.Character == 1 && preview.Elapsed == "00:01:08", "production SP file and preview");
+        }
+        var sp = new SaveSlotStore(Path.Combine(root, "real-sp"), false);
+        Check(sp.CopySoloLegacy(originalSp, Meta("SP"), ValidateSp), "real legacy SP import");
+        sp.PrepareLoad(1, ValidateSp);
+        Check(bytes.SequenceEqual(File.ReadAllBytes(Path.Combine(sp.Working, "save.sv"))) &&
+              bytes.SequenceEqual(File.ReadAllBytes(originalSp)), "production SP load preserves original bytes");
+        var assemblyPath = assembly.Location;
+        Check(Path.GetFullPath(plugin) == assemblyPath, "production preflight uses the new Coop DLL");
         Validate(fixture);
         Check(true, "production DLL preflights an existing real checkpoint without a Unity world");
         string realRoot = Path.Combine(root, "real-checkpoint");
@@ -156,6 +298,10 @@ static class Program {
         var header = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(rules));
         header["SAVEID"] = -1;
         File.WriteAllText(rules, header.ToString());
-        Throws(() => Validate(real.Working), "production preflight rejects mismatched host/rules identity");
+        Validate(real.Working);
+        Check(warning != null && warning.Contains("SAVEID"), "legacy mixed SAVEID emits a compatibility warning");
+        header.Remove("LEVEL");
+        File.WriteAllText(rules, header.ToString());
+        Throws(() => Validate(real.Working), "production preflight rejects a missing level flag");
     }
 }

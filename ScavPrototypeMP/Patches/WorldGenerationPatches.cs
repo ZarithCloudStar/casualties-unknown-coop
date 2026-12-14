@@ -19,6 +19,7 @@ namespace Together;
 [HarmonyPatch(typeof(PreRunScript), nameof(PreRunScript.StartRun))]
 public static class PreRunScript_StartRun_MultiplayerPatch {
     static bool Prefix(PreRunScript __instance, bool __runOriginal) {
+        if (!Net.IsRunning && !DedicatedServer.Active) return __runOriginal;
         if (!__runOriginal || WorldMP.IsMenuLoadPending) return false;
         if (DedicatedServer.Active && !DedicatedServer.AuthorizingRun) return false;
 #if FULLGAME
@@ -46,20 +47,26 @@ public static class PreRunScript_StartRun_MultiplayerPatch {
 
             return false;
         } else {
-#if FULLGAME
-            // Single-player: start a fresh vanilla run. Only session scratch is
-            // cleared; the five SP slots stay.
-            SpSaveSlots.BeginNewRun();
-#endif
+
             return true;
         }
         return true;
     }
 }
 
+[HarmonyPatch(typeof(PreRunScript), nameof(PreRunScript.ToggleSaveMenu))]
+internal static class MultiplayerContinueMenu {
+    static bool Prefix() {
+        if (!Net.IsRunning) return true;
+        if (Net.IsServer && !SaveSlotMenu.IsOpen) PreRunScript.instance.LoadRun("", 0);
+        return false;
+    }
+}
+
 [HarmonyPatch(typeof(PreRunScript), nameof(PreRunScript.LoadRun))]
 public static class PreRunScript_LoadRun_MultiplayerPatch {
     static bool Prefix(PreRunScript __instance, bool __runOriginal) {
+        if (!Net.IsRunning && !DedicatedServer.Active) return __runOriginal;
         if (!__runOriginal || WorldMP.IsMenuLoadPending) return false;
 #if FULLGAME
         if (DedicatedServer.Active && !DedicatedServer.AuthorizingRun && !SaveSlots.LoadPrepared) return false;
@@ -78,13 +85,7 @@ public static class PreRunScript_LoadRun_MultiplayerPatch {
 
             return false;
         } else {
-#if FULLGAME
-            // Single-player load: the SP slot page / prepared working copy owns
-            // this path. When slots are unavailable, let vanilla LoadRun run.
-            return SpSaveSlots.HandleLoadRun();
-#else
             return true;
-#endif
         }
         return true;
     }
@@ -836,7 +837,9 @@ public static class WorldGeneration_GenerateWorld_MultiplayerPatch {
 
 
 
+#if !FULLGAME
 [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.SaveAndExit))]
+#endif
 public static class WorldGenerationSaveAndExitPatch {
     // Client host-dead requests must run before the host-only slot-save guard.
     [HarmonyPriority(Priority.First + 100)]

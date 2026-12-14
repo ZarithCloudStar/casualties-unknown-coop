@@ -7,7 +7,7 @@ Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.dll"
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.CSharp.dll"
 $project = Join-Path $repo 'ScavPrototypeMP'
 $obj = Join-Path $repo "build\artifacts\CasualtiesTogether\obj\$Configuration"
-$output = Join-Path $repo "build\bugfix-$Configuration"
+$output = Join-Path $repo "build\cusave-Coop4-$Configuration"
 if ($SpikeFixture) { $output = Join-Path $repo "build\spike-sandbox-$Configuration" }
 if ($SpectatorBaseline) { $output = Join-Path $repo "build\spectator-tests\baseline-build-$Configuration" }
 New-Item -ItemType Directory -Force $output | Out-Null
@@ -21,17 +21,18 @@ public static class BuildInfo {
     public const string NETWORK_VERSION = "$($versions.NetworkVersion)";
     public const string UPDATE_VERSION = "$($versions.UpdateReleaseVersion)";
 }
-"@ | Set-Content -LiteralPath (Join-Path $obj 'BuildInfo.cs') -Encoding utf8
+"@ | Set-Content -LiteralPath (Join-Path $output 'BuildInfo.cs') -Encoding utf8
 $assemblyInfoPath = Join-Path $obj 'CasualtiesTogether.AssemblyInfo.cs'
 $assemblyInfo = [IO.File]::ReadAllText($assemblyInfoPath)
 $assemblyInfo = $assemblyInfo -replace '(?<=AssemblyInformationalVersionAttribute\(")[^"]+(?="\))', $version
-[IO.File]::WriteAllText($assemblyInfoPath, $assemblyInfo)
+[IO.File]::WriteAllText((Join-Path $output 'CasualtiesTogether.AssemblyInfo.cs'), $assemblyInfo)
 $defines = @('CASUALTIESTOGETHER','FULLGAME','RELEASE','MP_GAMEMODES','UNITY_2018_3_OR_NEWER','UNITY_2019_1_OR_NEWER','UNITY_5_3_OR_NEWER','UNITY_2018_4_OR_NEWER')
 if ($Configuration -eq 'PlaytestFullgame') { $defines += @('TESTING','PLAYTEST','PRERELEASE') }
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Preview).WithPreprocessorSymbols([string[]]$defines)
 $trees = [Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
 $sourceFiles = @(Get-ChildItem $project -Recurse -Filter '*.cs' | Where-Object { $_.FullName -notmatch '[\\/]obj[\\/]|[\\/]bin[\\/]|Optimizinator[\\/]Evidence[\\/]archived[\\/]EvidenceBag.cs$' })
-$sourceFiles += @(Get-Item "$obj\BuildInfo.cs", "$obj\MyPluginInfo.cs", "$obj\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
+$sourceFiles += @(Get-ChildItem (Join-Path $repo 'CuSave\Shared') -File -Filter '*.cs' | Sort-Object Name)
+$sourceFiles += @(Get-Item "$output\BuildInfo.cs", "$obj\MyPluginInfo.cs", "$output\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
 $assets = Get-Content (Join-Path $repo 'build\artifacts\CasualtiesTogether\obj\project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
 $cache = @($assets.packageFolders.Keys)[0]
 $paths = @{}
@@ -87,9 +88,13 @@ foreach ($file in Get-ChildItem 'F:\cu-port\CU_102_B\BepInEx\core' -Filter '*.dl
     $paths[$file.Name] = $file.FullName
 }
 $paths['Assembly-CSharp.dll'] = Join-Path $obj 'publicized\Assembly-CSharp.dll'
+$attributeSource = ($sourceFiles | Where-Object Name -eq 'IgnoresAccessChecksToAttribute.cs' | Select-Object -First 1).FullName
+if (!$attributeSource) { throw "Missing publicizer attribute source." }
+& (Join-Path $PSScriptRoot 'Build-CuSave.ps1') -Repo $repo -OutputRoot $output -Obj $obj -Paths $paths -ParseOptions $options -AttributeSource $attributeSource
+$paths['CuSave.Contracts.dll'] = Join-Path $output 'CuSave.Contracts.dll'
 $refs = [Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
 foreach ($path in $paths.Values) { $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path)) }
-$compileOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
+$compileOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithDeterministic($true).WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
 $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CasualtiesMP', $trees, $refs, $compileOptions)
 $resources = [Collections.Generic.List[Microsoft.CodeAnalysis.ResourceDescription]]::new()
 [xml]$xml = Get-Content (Join-Path $project 'CasualtiesTogether.csproj') -Raw
@@ -122,6 +127,15 @@ if ($isFullgame) {
     $built = Join-Path $output 'CasualtiesMP.dll'
     $asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly($built)
     try { $refNames = @($asm.MainModule.AssemblyReferences | ForEach-Object Name) } finally { $asm.Dispose() }
+    if ($refNames -notcontains 'CuSave.Contracts' -or $refNames -contains 'CuSave') { throw "Coop save ABI violation" }
+    foreach ($name in @('CuSave','CuSave.Contracts')) {
+        $check = [Mono.Cecil.AssemblyDefinition]::ReadAssembly((Join-Path $output "$name.dll"))
+        try {
+            $required = @($check.MainModule.AssemblyReferences | ForEach-Object Name)
+            if ($name -eq 'CuSave.Contracts' -and @($required | Where-Object { $_ -notin @('mscorlib','netstandard','System.Runtime') }).Count) { throw "Impure Contracts" }
+            if ($name -eq 'CuSave' -and ($required -notcontains 'CuSave.Contracts' -or $required -match 'CasualtiesMP|LiteEntity|LiteNetLib|Steamworks|CUCoreLib')) { throw "Standalone dependency violation" }
+        } finally { $check.Dispose() }
+    }
     if ($refNames -contains 'Steamworks.NET') {
         throw "Fullgame build referenced standalone Steamworks.NET; use com.rlabrecque.steamworks.net. See bugfix6/bugfix8 callback-dispatcher fix."
     }

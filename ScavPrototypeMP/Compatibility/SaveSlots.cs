@@ -18,7 +18,7 @@ internal static class SaveSlots {
     internal static bool Enabled {
         get {
 #if TESTING
-            if (Environment.GetCommandLineArgs().Contains("--mp-ending-test")) return false;
+            if (Environment.GetCommandLineArgs().Contains("--mp-ending-test") && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CT_ENDING_TEST_SAVE"))) return false;
 #endif
             return Util.GameIsFull();
         }
@@ -42,7 +42,7 @@ internal static class SaveSlots {
     internal static string PreviewDirectory {
         get {
             Ensure();
-            foreach (int i in Enumerable.Range(1, 5).OrderBy(i => i == active ? 0 : 1)) {
+            foreach (int i in store.Ids.OrderBy(i => i == active ? 0 : 1)) {
                 try { if (store.Read(i) != null) return store.Data(i); }
                 catch (Exception ex) { log.warn($"SLOTS: preview slot={i}: {ex.Message}"); }
             }
@@ -52,55 +52,25 @@ internal static class SaveSlots {
     internal static bool HasSave {
         get {
             Ensure();
-            for (int i = 1; i <= 5; i++) { try { if (store.Read(i) != null) return true; } catch { } }
+            foreach (int i in store.Ids) { try { if (store.Read(i) != null) return true; } catch { } }
             return false;
         }
     }
     internal static void Ensure() {
-        if (store != null) return;
-        store = new SaveSlotStore(SavesystemPatch.MultiplayerSaveRoot);
-        try {
-            // 迁移前先修复旧档常见的不一致：当前层快照与 save.sv 不是同一层/同一存档时，
-            // 丢弃快照并按"本层开头"迁移（旧版本也只是 warn，不会因此拒绝）。
-            if (store.Migrate(ReadMeta, stage => { RepairLegacySnapshot(stage); Validate(stage); }))
-                log.l("SLOTS: copied legacy mp_save to slot=1; root originals retained");
-        } catch (Exception ex) { log.error("SLOTS: legacy migration failed; original files retained: " + ex); }
-        try { active = store.ReadActive(); }
-        catch (Exception ex) { log.error("SLOTS: active slot could not be read: " + ex); }
-        log.l($"SLOTS: initialized active={active} working={store.Working}");
+        store ??= OpenProfile();
     }
-    static void RepairLegacySnapshot(string folder) {
-        try {
-            var rulesPath = Path.Combine(folder, SavesystemPatch.mpsaveheaderfile);
-            if (!File.Exists(rulesPath)) return;
-            var rules = JObject.Parse(File.ReadAllText(rulesPath));
-            if (!(rules.Value<bool?>("LEVEL") ?? false)) return;
-            var root = ReadRoot(folder);
-            int? saveBiome = root.Value<int?>("biome");
-            var objects = Path.Combine(folder, "world_objects.bin");
-            if (saveBiome == null || !File.Exists(objects)) return;
-            var document = ReadSnapshotDocument(objects);
-            if (document.biome == saveBiome.Value) return;
-            foreach (var name in new[] { "world_tiles.bin", "world_fluid.bin", "world_objects.bin" }) {
-                var file = Path.Combine(folder, name);
-                if (File.Exists(file)) File.Delete(file);
-            }
-            rules["LEVEL"] = false;
-            File.WriteAllText(rulesPath, rules.ToString(Newtonsoft.Json.Formatting.Indented));
-            log.warn($"SLOTS: 旧存档的当前层快照属于层 {document.biome}，而 save.sv 在层 {saveBiome.Value}；"
-                + "已丢弃该快照并按“本层开头”迁移（角色/物品/规则保留）。");
-        } catch (Exception e) {
-            log.warn("SLOTS: 旧存档快照修复失败，按原样继续迁移: " + e.Message);
-        }
+    static SaveSlotStore OpenProfile() {
+        var profile = new SaveSlotStore(DedicatedServer.Active ? DedicatedServer.Root : Application.persistentDataPath);
+        log.l($"SLOTS: initialized active={active} working={profile.Working}");
+        return profile;
     }
     internal static void BeginNewRun() {
         Ensure();
         // Only session scratch is discarded; published slots and legacy root stay.
-        if (Directory.Exists(store.Working)) Directory.Delete(store.Working, true);
+        store.ResetWorking();
         active = loading = 0;
-        try { store.WriteActive(0); } catch (Exception ex) { log.warn("SLOTS: could not persist new-run active reset: " + ex); }
         ResetCaches();
-        log.l("SLOTS: new run, no active slot; all five slots retained");
+        log.l("SLOTS: new run, no active slot; all slots retained");
     }
     static void ResetCaches() {
         CharacterRunMemory.ResetForDirectory();
@@ -127,7 +97,7 @@ internal static class SaveSlots {
     static void StartPreparedSlot(int slot) {
         PrepareLoadSlot(slot);
         log.l($"SLOTS: loading slot={slot} source={Store.Data(slot)} working={DirectoryPath}");
-        PreRunScript.instance.LoadRun();
+        PreRunScript.instance.LoadRun("", 0);
     }
 
     internal static void ClearPreviousWorldPeers() {
@@ -166,19 +136,19 @@ internal static class SaveSlots {
     }
 
     internal static Action ImportTransferredSlot(int slot, string source, string hostName) {
-        if (!Enabled || slot < 1 || slot > SaveSlotStore.Count) throw new InvalidOperationException("无效的存档槽位。");
+        if (!Enabled || slot < 1) throw new InvalidOperationException("无效的存档槽位。");
         if (string.IsNullOrWhiteSpace(source) || !Directory.Exists(source)) throw new InvalidDataException("迁移存档暂存目录不存在。");
         Ensure();
         Validate(source);
         var root = ReadRoot(source);
-        var meta = new SaveSlotStore.Meta {
+        var meta = new SlotMeta {
             name = SaveSlotStore.CleanName("主机迁移存档"),
             hostName = string.IsNullOrWhiteSpace(hostName) ? "新主机" : hostName,
             modVersion = Plugin.MOD_VERSION,
             buildTag = KSteam.GetModBuildTag(),
             savedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             layer = root.Value<int>("biome"),
-            playerCount = Directory.GetDirectories(source).Count(path => Path.GetFileName(path).StartsWith("STEAM_", StringComparison.Ordinal))
+            playerCount = Directory.GetDirectories(source).Count(SaveSlotStore.Player)
         };
         var rollback = Store.PublishTransfer(slot, meta, source, Validate);
         log.l($"SLOTS: imported host transfer slot={slot} source={source}");
@@ -186,14 +156,14 @@ internal static class SaveSlots {
     }
 
     internal static void PrepareTransferredLoad(int slot) {
-        if (!Enabled || !Net.IsServer || !Net.IsRunning || slot < 1 || slot > SaveSlotStore.Count)
+        if (!Enabled || !Net.IsServer || !Net.IsRunning || slot < 1)
             throw new InvalidOperationException("无法准备迁移存档。");
         PrepareLoadSlot(slot);
         log.l($"SLOTS: prepared transferred slot={slot} source={Store.Data(slot)} working={DirectoryPath}");
     }
 
     // A failed next-layer handoff can resume the original host's verified
-    // working checkpoint without publishing over any of their five slots.
+    // working checkpoint without publishing over any published slot.
     internal static void PrepareTransferredWorkingLoad() {
         if (!Enabled || !Net.IsHost || Busy || LoadPrepared) throw new InvalidOperationException("无法准备恢复存档。");
         Validate(DirectoryPath);
@@ -221,10 +191,10 @@ internal static class SaveSlots {
     }
     internal static void ApplyPreparedSettings() {
         var settings = ReadRunSettings(ReadRoot(DirectoryPath));
-        // Do not restore RULES from mp_rules.json. Rules are a live lobby
-        // setting and the current UI values must survive a load.
+        var rules = JObject.Parse(File.ReadAllText(Path.Combine(DirectoryPath, SavesystemPatch.mpsaveheaderfile)));
+        if (rules["RULES"] is JObject saved) Multiplayer.rules = saved.ToObject<MultiplayerGameRules>();
         WorldMP.ApplyRunSettings(settings);
-        log.l($"SLOTS: applied saved run settings; kept current multiplayer rules before starting slot={loading}");
+        log.l($"SLOTS: applied saved run settings; restored available rules before starting slot={loading}");
     }
 
     internal static Dictionary<string, object> ReadRunSettings(JObject root) {
@@ -270,7 +240,7 @@ internal static class SaveSlots {
             try {
                 if (PreRunScript.instance == null) throw new InvalidOperationException("Load menu disappeared while closing old connections.");
                 if (slot != 0) StartPreparedSlot(slot);
-                else PreRunScript.instance.LoadRun();
+                else PreRunScript.instance.LoadRun("", 0);
             } catch (Exception ex) { CancelLoad(); Report("恢复读档失败，原存档已保留。", ex); }
             return;
         }
@@ -281,7 +251,10 @@ internal static class SaveSlots {
     }
     internal static void WithTarget(int slot, string name, Action action) {
         if (!Net.IsServer || !Net.IsRunning) throw new InvalidOperationException("只有主机可以保存。");
-        saveTarget = slot; saveName = SaveSlotStore.CleanName(name);
+        if (Busy || saveTarget != 0) throw new InvalidOperationException("A slot write is already active.");
+        Ensure();
+        saveName = SaveSlotStore.CleanName(name ?? store.Read(slot)?.meta.name ?? $"专服槽位 {slot}");
+        saveTarget = slot;
         try { action(); }
         finally { saveTarget = 0; saveName = null; }
     }
@@ -295,7 +268,7 @@ internal static class SaveSlots {
         Busy = true;
         string previousPath = SavesystemPatch.savedatapathreplacement;
         try {
-            var meta = new SaveSlotStore.Meta { name = name, hostName = ScavPlayer.LocalPlayer?.playerName ?? "主机",
+            var meta = new SlotMeta { name = name, hostName = ScavPlayer.LocalPlayer?.playerName ?? "主机",
                 modVersion = Plugin.MOD_VERSION, buildTag = KSteam.GetModBuildTag(), savedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 playerCount = ScavPlayer.ClientIdToPlayerDict.Count };
             log.l($"SLOTS: saving slot={slot} name={name} source={store.Working}");
@@ -316,10 +289,6 @@ internal static class SaveSlots {
     }
     static void RememberActive(int slot) {
         active = slot;
-        // The slot itself is already committed. A preference failure is reported
-        // separately and must not be misreported as loss of the successful save.
-        try { store.WriteActive(slot); }
-        catch (Exception ex) { Report("存档已完成，但未能记住当前槽位；下次请重新选择。", ex); }
     }
     internal static void SaveVanilla() {
         bool midlevel = !WorldGeneration_SaveAndExit_Slots.InBottomExit && !ServerMain.CheckIfEnoughPeopleAreAtLayerFinish();
@@ -346,7 +315,8 @@ internal static class SaveSlots {
         });
     }
     internal static JObject ReadRoot(string folder) => JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(Path.Combine(folder, "save.sv"))));
-    internal static void Validate(string folder) {
+    internal static void Validate(string folder) => ValidateCore(folder, text => log.warn(text));
+    internal static void ValidateCore(string folder, Action<string> warn) {
         var root = ReadRoot(folder);
         if (root.Value<int?>("biome") == null || root["body"] == null || root["items"] == null) throw new InvalidDataException("主机存档数据不完整。");
         var rules = JObject.Parse(File.ReadAllText(Path.Combine(folder, SavesystemPatch.mpsaveheaderfile)));
@@ -358,7 +328,7 @@ internal static class SaveSlots {
         var bodySaveId = root.Value<int?>("cId");
         bool identityMismatch = rulesSaveId != bodySaveId;
         if (identityMismatch) {
-            log.warn($"SLOTS: 存档身份不一致（rules.SAVEID={rulesSaveId} save.sv.cId={bodySaveId}），按旧版本兼容方式继续");
+            warn($"SLOTS: 存档身份不一致（rules.SAVEID={rulesSaveId} save.sv.cId={bodySaveId}），按旧版本兼容方式继续");
         }
         if (rules.Value<bool>("LEVEL")) {
             foreach (string file in new[] { "world_tiles.bin", "world_fluid.bin", "world_objects.bin" })
@@ -389,19 +359,27 @@ internal static class SaveSlots {
             new Newtonsoft.Json.JsonSerializerSettings { TypeNameHandling = Newtonsoft.Json.TypeNameHandling.None, MaxDepth = 64 })
             ?? throw new InvalidDataException("世界对象快照为空。");
     }
-    static SaveSlotStore.Meta ReadMeta(string folder) {
-        var root = ReadRoot(folder);
-        var rules = JObject.Parse(File.ReadAllText(Path.Combine(folder, SavesystemPatch.mpsaveheaderfile)));
-        return new SaveSlotStore.Meta { layer = root.Value<int>("biome"), savedAtUnix = new DateTimeOffset(File.GetLastWriteTimeUtc(Path.Combine(folder, "save.sv"))).ToUnixTimeSeconds(),
-            playerCount = (rules["PLRPOSE"] as JObject)?.Count ?? (rules["PLRPOS"] as JObject)?.Count ?? 1,
-            hostName = "旧存档主机", modVersion = rules.Value<string>("MPVERSION") ?? "未知", buildTag = "未知（旧存档）" };
-    }
     internal static void Report(string message, Exception ex) {
         log.error("SLOTS: " + message + (ex == null ? "" : " " + ex));
         try { SaveSlotMenu.ShowError(message); }
         catch (Exception uiError) { log.error("SLOTS: could not display modal: " + uiError); }
         try { Multiplayer.DoMultiplayerStatusMessageLog(message); }
         catch (Exception statusError) { log.error("SLOTS: could not display status: " + statusError); }
+    }
+}
+
+// RefreshSaves builds the official list synchronously in PreRunScript.Start.
+// Separate existing Coop4 files first, without opening the legacy import prompt.
+[HarmonyPatch(typeof(PreRunScript), nameof(PreRunScript.RefreshSaves))]
+internal static class SeparateCoopSaves {
+    static void Prefix() {
+        if (DedicatedServer.Active || !SaveSlots.Enabled) return;
+        OfficialSaveList.RememberPrefab();
+        try { SaveSlots.Ensure(); }
+        catch (Exception ex) {
+            log.error("SLOTS: " + ex);
+            SaveSlotMenu.ShowError("多人存档整理未完成，请检查存档目录后重启。\n" + ex.Message);
+        }
     }
 }
 
@@ -417,13 +395,12 @@ internal static class WorldGeneration_SaveAndExit_Slots {
         internal Skills skills;
         internal string skillsJson;
     }
-    [HarmonyPriority(Priority.First)]
+    [HarmonyPriority(Priority.First + 100)]
     static bool Prefix(WorldGeneration __instance, bool __runOriginal, out Progress __state) {
         __state = null;
-        if (!__runOriginal) return false;
+        if (!__runOriginal || !WorldGenerationSaveAndExitPatch.Prefix(__instance)) return false;
+        if (!Net.IsRunning) return !DedicatedServer.Active;
         if (!SaveSlots.Enabled) return true;
-        // Single-player uses the SP slot flow / vanilla SaveAndExit.
-        if (!Net.IsRunning) return true;
         if (!Net.IsServer || SaveSlots.Busy || SaveCurrentLayerExit.IsSaving || SaveSlotMenu.IsOpen) return false;
         if (SavesystemPatch.PreserveSave) return true;
         if (SaveSlots.Active == 0 && !resuming) {
@@ -471,7 +448,8 @@ internal static class ConsoleSaveAndQuit_Slots {
         if (command == null) return;
         var original = command.action;
         command.action = args => {
-            if (!Util.GameIsFull() || !Net.IsRunning || SavesystemPatch.PreserveSave || !Util.IsInWorld()) { original(args); return; }
+            if (!Util.GameIsFull() || SavesystemPatch.PreserveSave || !Util.IsInWorld()) { original(args); return; }
+            if (!Net.IsRunning) { original(args); return; }
             if (!Net.IsServer) { SaveSlots.Report("只有主机可以保存并退出。", null); return; }
             if (Con.IsConsoleOpen()) ConsoleScript.instance.ToggleActiveState();
             SaveCurrentLayerExit.Request();

@@ -486,6 +486,9 @@ return;
 #if !RELEASE
 log.l("OPENING THE MENU");
 #endif
+#if FULLGAME
+if (!UIMainMenu.mainmenu_open) SaveSlotMenu.OnMultiplayerMenuOpened();
+#endif
 UIMainMenu.SetOpen(!UIMainMenu.mainmenu_open);
 if (runSettingsMenu != null) {
 runSettingsMenu.SetActive(false);

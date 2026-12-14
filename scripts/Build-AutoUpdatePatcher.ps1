@@ -1,4 +1,4 @@
-param([ValidateSet('ShipFullgame','PlaytestFullgame')][string]$Configuration = 'ShipFullgame')
+param([ValidateSet('ShipFullgame','PlaytestFullgame')][string]$Configuration = 'ShipFullgame', [switch]$CuSaveOutput)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.dll"
@@ -6,6 +6,7 @@ Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.CSharp.dll"
 
 $sourceDirectory = Join-Path $repo 'ScavPrototypeMP-AutoUpdaterPatcher'
 $output = Join-Path $repo "build\autoupdate-patcher-$Configuration"
+if ($CuSaveOutput) { $output = Join-Path $repo "build\cusave-Coop4-patcher-$Configuration" }
 New-Item -ItemType Directory -Force $output | Out-Null
 $game = 'F:\cu-port\CU_Fullgame'
 if (!(Test-Path -LiteralPath (Join-Path $game 'CasualtiesUnknown_Data\Managed\mscorlib.dll'))) {
@@ -27,7 +28,7 @@ foreach ($path in @(
 
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
     [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary
-).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
+).WithDeterministic($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
 $parseOptions = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Latest)
 $trees = [Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
 foreach ($file in @('TogetherAutoUpdaterPatcher.cs', 'StagedPackageApplier.cs')) {

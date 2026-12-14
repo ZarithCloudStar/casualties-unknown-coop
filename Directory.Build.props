@@ -4,12 +4,12 @@
 	<PropertyGroup>
 
 		<!-- CUCoreLib 1.2 fullgame baseline preview. -->
-		<ModVersion>5.5.8-Coop3</ModVersion>
+		<ModVersion>5.5.8-Coop4</ModVersion>
 		<FullModVersion>$(ModVersion)</FullModVersion>
 		<!-- Wire/protocol identity; intentionally separate from the package version. -->
-		<NetworkVersion>5.5.8-Coop3</NetworkVersion>
+		<NetworkVersion>5.5.8-Coop4</NetworkVersion>
 		<!-- Release identity for the local update checker only; never changes the wire version. -->
-		<UpdateReleaseVersion>5.5.8-Coop3</UpdateReleaseVersion>
+		<UpdateReleaseVersion>5.5.8-Coop4</UpdateReleaseVersion>
 
 		<!-- VS/solution builds set SolutionDir; direct `dotnet build <project>` does not. -->
 		<SlnRoot Condition="'$(SlnRoot)' == '' and '$(SolutionDir)' != ''">$(SolutionDir)</SlnRoot>
@@ -117,7 +117,7 @@
 		<FullModVersion>$(ModVersion)</FullModVersion>
 	</PropertyGroup>
 
-	<Target Name="EnsureGamePathsResolved" BeforeTargets="PrepareForBuild">
+	<Target Name="EnsureGamePathsResolved" BeforeTargets="PrepareForBuild" Condition="'$(MSBuildProjectName)' != 'CuSave.Contracts'">
 		<PropertyGroup>
 			<ErrorText>This project requires a Casualties Unknown game installation to build. Set CASUALTIESTOGETHER_GAME_PATH environment variable, create a CU_Fullgame or CU_Demo folder next to the solution!</ErrorText>
 		</PropertyGroup>

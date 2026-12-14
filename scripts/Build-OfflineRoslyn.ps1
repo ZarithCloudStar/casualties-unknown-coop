@@ -1,21 +1,37 @@
-param([ValidateSet('ShipFullgame','PlaytestFullgame')][string]$Configuration, [switch]$SpectatorBaseline)
+param([ValidateSet('ShipFullgame','PlaytestFullgame')][string]$Configuration, [switch]$SpectatorBaseline, [string]$GamePath = 'D:\steam\steamapps\common\Casualties Unknown')
 # SDK-less fallback. Uses PowerShell's compiler and the repository's existing
-# publicizer output/package cache. Does not replace the normal SDK build.
+# generated assembly metadata/package cache. Does not replace the normal SDK build.
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.dll"
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.CSharp.dll"
 $project = Join-Path $repo 'ScavPrototypeMP'
 $obj = Join-Path $repo "build\artifacts\CasualtiesTogether\obj\$Configuration"
-$output = Join-Path $repo "build\bugfix-$Configuration"
+$output = Join-Path $repo "build\coop4-$Configuration"
 if ($SpectatorBaseline) { $output = Join-Path $repo "build\spectator-tests\baseline-build-$Configuration" }
 New-Item -ItemType Directory -Force $output | Out-Null
+[xml]$buildProps = Get-Content (Join-Path $repo 'Directory.Build.props') -Raw
+$versions = $buildProps.Project.PropertyGroup | Where-Object { $_.ModVersion }
+$version = [string]$versions.ModVersion
+@"
+namespace Together;
+public static class BuildInfo {
+    public const string MOD_VERSION = "$version";
+    public const string NETWORK_VERSION = "$($versions.NetworkVersion)";
+    public const string UPDATE_VERSION = "$($versions.UpdateReleaseVersion)";
+}
+"@ | Set-Content -LiteralPath (Join-Path $output 'BuildInfo.cs') -Encoding utf8
+$assemblyInfoPath = Join-Path $obj 'CasualtiesTogether.AssemblyInfo.cs'
+$assemblyInfo = [IO.File]::ReadAllText($assemblyInfoPath)
+$assemblyInfo = $assemblyInfo -replace '(?<=AssemblyInformationalVersionAttribute\(")[^"]+(?="\))', $version
+$assemblyInfo = $assemblyInfo -replace '(?m)^\[assembly: System\.Reflection\.AssemblyConfigurationAttribute\("[^"]*"\)\]\s*\r?\n', ''
+[IO.File]::WriteAllText((Join-Path $output 'CasualtiesTogether.AssemblyInfo.cs'), $assemblyInfo)
 $defines = @('CASUALTIESTOGETHER','FULLGAME','RELEASE','MP_GAMEMODES','UNITY_2018_3_OR_NEWER','UNITY_2019_1_OR_NEWER','UNITY_5_3_OR_NEWER','UNITY_2018_4_OR_NEWER')
 if ($Configuration -eq 'PlaytestFullgame') { $defines += @('TESTING','PLAYTEST','PRERELEASE') }
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Preview).WithPreprocessorSymbols([string[]]$defines)
 $trees = [Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
 $sourceFiles = @(Get-ChildItem $project -Recurse -Filter '*.cs' | Where-Object { $_.FullName -notmatch '[\\/]obj[\\/]|[\\/]bin[\\/]|Optimizinator[\\/]Evidence[\\/]archived[\\/]EvidenceBag.cs$' })
-$sourceFiles += @(Get-Item "$obj\BuildInfo.cs", "$obj\MyPluginInfo.cs", "$obj\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
+$sourceFiles += @(Get-Item "$output\BuildInfo.cs", "$obj\MyPluginInfo.cs", "$output\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
 $assets = Get-Content (Join-Path $repo 'build\artifacts\CasualtiesTogether\obj\project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
 $cache = @($assets.packageFolders.Keys)[0]
 $paths = @{}
@@ -39,7 +55,8 @@ foreach ($file in $sourceFiles) {
     $trees.Add([Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText($file.FullName), $options, $file.FullName))
 }
 # Unity's framework facade set is used, never PowerShell's .NET runtime refs.
-$managed = 'F:\cu-port\CU_Fullgame\CasualtiesUnknown_Data\Managed'
+$game = $GamePath
+$managed = Join-Path $game 'CasualtiesUnknown_Data\Managed'
 # Fullgame must share the game's own Steamworks dispatcher. The standalone
 # Steamworks.NET assembly has a second CallbackDispatcher over the same native
 # event queue, so whichever dispatcher runs first can consume an incoming
@@ -52,13 +69,24 @@ if ($isFullgame) { $libsSkip += @('Steamworks.NET.dll','com.rlabrecque.steamwork
 foreach ($file in Get-ChildItem (Join-Path $repo 'libs\dlls') -Filter '*.dll' | Where-Object Name -NotIn $libsSkip) { $paths[$file.Name] = $file.FullName }
 # Match the project's nested CUCoreLib reference used by the skin sources.
 $paths['CUCoreLib.dll'] = Join-Path $repo 'libs\dlls\CUCoreLib\CUCoreLib.dll'
-foreach ($file in Get-ChildItem 'F:\cu-port\CU_Fullgame\BepInEx\core' -Filter '*.dll' | Where-Object Name -NE '0Harmony20.dll') {
+foreach ($file in Get-ChildItem (Join-Path $game 'BepInEx\core') -Filter '*.dll' | Where-Object Name -NE '0Harmony20.dll') {
     $paths[$file.Name] = $file.FullName
 }
-$paths['Assembly-CSharp.dll'] = Join-Path $obj 'publicized\Assembly-CSharp.dll'
+Add-Type -Path (Join-Path $game 'BepInEx\core\Mono.Cecil.dll')
+$assembly = [Mono.Cecil.AssemblyDefinition]::ReadAssembly("$managed\Assembly-CSharp.dll")
+try {
+    if (!($assembly.MainModule.GetType('SaveSystem').Fields.Name -contains 'runToLoad')) { throw 'Expected game 1.1' }
+    foreach ($t in $assembly.MainModule.GetTypes()) {
+        if ($t.IsNested) { $t.IsNestedPublic = $true } elseif ($t.Name -ne '<Module>') { $t.IsPublic = $true }
+        foreach ($m in $t.Methods) { $m.IsPublic = $true }
+        foreach ($f in $t.Fields) { if ($t.Events.Name -notcontains $f.Name) { $f.IsPublic = $true } }
+    }
+    $paths['Assembly-CSharp.dll'] = "$output\Assembly-CSharp.dll"
+    $assembly.Write($paths['Assembly-CSharp.dll'])
+} finally { $assembly.Dispose() }
 $refs = [Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
 foreach ($path in $paths.Values) { $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path)) }
-$compileOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
+$compileOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithDeterministic($true).WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
 $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CasualtiesMP', $trees, $refs, $compileOptions)
 $resources = [Collections.Generic.List[Microsoft.CodeAnalysis.ResourceDescription]]::new()
 [xml]$xml = Get-Content (Join-Path $project 'CasualtiesTogether.csproj') -Raw
@@ -87,10 +115,29 @@ if (!$result.Success) { $diagnostics | Select-Object -First 12; throw "Offline c
 # the standalone Steamworks.NET alongside it creates a second callback dispatcher
 # and randomly steals SteamNetConnectionStatusChanged from the mod.
 if ($isFullgame) {
-    Add-Type -Path 'F:\cu-port\CU_Fullgame\BepInEx\core\Mono.Cecil.dll'
+    Add-Type -Path (Join-Path $game 'BepInEx\core\Mono.Cecil.dll')
     $built = Join-Path $output 'CasualtiesMP.dll'
     $asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly($built)
-    try { $refNames = @($asm.MainModule.AssemblyReferences | ForEach-Object Name) } finally { $asm.Dispose() }
+    $native = [Mono.Cecil.AssemblyDefinition]::ReadAssembly("$managed\Assembly-CSharp.dll")
+    try {
+        $refNames = @($asm.MainModule.AssemblyReferences | ForEach-Object Name)
+        $targets = 0
+        foreach ($type in $asm.MainModule.GetTypes()) {
+            foreach ($attr in $type.CustomAttributes) {
+                if ($attr.AttributeType.Name -ne 'HarmonyPatch' -or $attr.ConstructorArguments.Count -lt 2) { continue }
+                $owner = $attr.ConstructorArguments[0].Value
+                $method = $attr.ConstructorArguments[1].Value
+                if ($owner.Scope.Name -ne 'Assembly-CSharp' -or $method -isnot [string]) { continue }
+                $target = $native.MainModule.GetType($owner.FullName)
+                if ($target.Methods.Name -notcontains $method -and $target.Properties.Name -notcontains $method) {
+                    throw "Missing game patch target $owner.$method ($type)"
+                }
+                $targets++
+            }
+        }
+        "Verified $targets direct game patch target names."
+    } finally { $native.Dispose(); $asm.Dispose() }
+    if ($refNames -match '^CuSave') { throw 'Legacy save dependency' }
     if ($refNames -contains 'Steamworks.NET') {
         throw "Fullgame build referenced standalone Steamworks.NET; use com.rlabrecque.steamworks.net. See bugfix6/bugfix8 callback-dispatcher fix."
     }
@@ -98,4 +145,4 @@ if ($isFullgame) {
         throw "Fullgame build did not reference the game's com.rlabrecque.steamworks.net assembly."
     }
 }
-"$Configuration Roslyn compile: 0 errors; $output (SDK/MSBuild unavailable)"
+"$Configuration Roslyn compile: 0 errors; $output (offline Roslyn)"

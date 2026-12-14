@@ -329,6 +329,6 @@ static class P6LegacyPointerAndChatInput {
     }
 
     [HarmonyPriority(Priority.First)]
-    static bool Prefix() => !P6Screens.OwnsInput;
+    static bool Prefix() => !P6Screens.OwnsInput && !SaveSlotMenu.IsOpen;
 }
 #endif

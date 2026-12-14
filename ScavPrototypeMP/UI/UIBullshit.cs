@@ -1343,7 +1343,7 @@ DrawGuiSprite(icon, middle, color);
 return new Rect(x, y, pair, size);
 }
 
-static void DrawGuiSprite(Rect r, Sprite sprite, Color color) {
+internal static void DrawGuiSprite(Rect r, Sprite sprite, Color color) {
 if (sprite == null || sprite.texture == null) {
 return;
 }

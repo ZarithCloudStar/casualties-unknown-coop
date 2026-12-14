@@ -34,7 +34,7 @@ namespace Together {
     [BepInProcess("CT_EndingTest_B.exe")]
 #endif
     [BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
-    public class Plugin : BaseUnityPlugin {
+    public partial class Plugin : BaseUnityPlugin {
         internal static ManualLogSource log;
         internal static new ManualLogSource Logger => log;
         internal const string FORCEDISABLE_PLAYERPREF_KEY = "CasualtiesMP_FORCE_DISABLE_MP_MOD";
@@ -44,9 +44,9 @@ namespace Together {
         internal Harmony harmony;
 
 
-        public static string TARGET_GAME_VERSION => Util.GameIsFull() ? "1.0.2" : "7.0.1";
+        public static string TARGET_GAME_VERSION => Util.GameIsFull() ? "1.1.0" : "7.0.1";
         internal static bool SupportsGameVersion(string version) => Util.GameIsFull()
-            ? version == "1.0.2"
+            ? version == "1.1.0"
             : version == TARGET_GAME_VERSION;
         public static readonly string MOD_VERSION = BuildInfo.MOD_VERSION;
         public static string FULL_MOD_VERSION { get; internal set; }
@@ -269,6 +269,20 @@ namespace Together {
 
 
         void Awake_Stage2() {
+#if FULLGAME
+            if (Harmony.HasAnyPatches("cuport.save") ||
+                System.IO.Directory.EnumerateFiles(BepInEx.Paths.PluginPath, "*.dll", System.IO.SearchOption.AllDirectories)
+                    .Any(path => string.Equals(System.IO.Path.GetFileName(path), "CuSave.dll", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(System.IO.Path.GetFileName(path), "CuSave.Contracts.dll", StringComparison.OrdinalIgnoreCase) ||
+                        (string.Equals(System.IO.Path.GetFileName(path), "CasualtiesMP.dll", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(System.IO.Path.GetFullPath(path), System.IO.Path.GetFullPath(typeof(Plugin).Assembly.Location), StringComparison.OrdinalIgnoreCase)))) {
+                const string conflict = "Coop4 已停用。请移除旧 CuSave.dll、CuSave.Contracts.dll 和旧版/重复的 Coop4 插件，再重启。";
+                Logger.LogError(conflict);
+                LoadErrorNotifier.errorstr += conflict;
+                this.AddComponent<LoadErrorNotifier>();
+                return;
+            }
+#endif
 
 #if PLAYTEST
             DebugMenuSettings.is_verbose = true;
@@ -284,13 +298,13 @@ namespace Together {
             if (!SupportsGameVersion(Application.version)) {
                 LoadErrorNotifier.errorstr += $"Mismatching version detected: TARGET: {TARGET_GAME_VERSION} - CURRENT: {Application.version}";
 
-                if (Util.GameIsFull()) LoadErrorNotifier.errorstr += $"\n请更新游戏至 1.0.2，并确保所有玩家安装 {MOD_VERSION}。Please update the game to 1.0.2 and install {MOD_VERSION} on every peer.";
+                if (Util.GameIsFull()) LoadErrorNotifier.errorstr += $"\n请更新游戏至 1.1.0，并确保所有玩家安装 {MOD_VERSION}。Please update the game to 1.1.0 and install {MOD_VERSION} on every peer.";
                 Together.log.error(LoadErrorNotifier.errorstr);
 
                 LoadErrorNotifier.errorstr += "\n";
 #if FULLGAME
                 this.AddComponent<LoadErrorNotifier>();
-                return; // Do not run 1.0.2-only patches/settings against an older full game.
+                return; // Do not run 1.1.0-only patches/settings against an older full game.
 #endif
             }
 
@@ -1159,7 +1173,7 @@ namespace Together {
 
                         var prs = PreRunScript.instance;
                         if (prs != null) {
-                            prs.LoadRun();
+                            prs.LoadRun("", 0);
                         }
                         yield return new WaitForSecondsRealtime(3f);
 
@@ -1515,6 +1529,7 @@ namespace KrokoshaCasualtiesMP_DISABLED_STATE {
 
 
 }
+
 
 
 

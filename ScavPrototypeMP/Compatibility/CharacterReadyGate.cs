@@ -106,7 +106,7 @@ internal static class CharacterReadyGate {
         if (LoadQueued && !Blocked && PreRunScript.instance != null &&
             (Net.IsDedicatedServer || CharacterLobby.HostChosen) && CharacterLobby.MissingReadyCount == 0) {
             LoadQueued = false;
-            PreRunScript.instance.LoadRun();
+            PreRunScript.instance.LoadRun("", 0);
         }
         if (!Blocked) return;
         float now = Time.unscaledTime;

@@ -43,7 +43,7 @@ internal static class LobbyLoadRegression {
                 expectedLayer = data.Value<int>("biome");
                 hostGear = string.Join(",", data["items"].Select(i => i.Value<string>("id")).OrderBy(i => i));
                 if (Queued) {
-                    PreRunScript.instance.LoadRun();
+                    PreRunScript.instance.LoadRun("", 0);
                     Check(CharacterReadyGate.LoadQueued && !WorldMP.IsMenuLoadPending, "load queued before admission without starting a world");
                     PreRunScript.instance.StartRun();
                     Check(File.Exists(Marker("save.sv")) && CharacterReadyGate.LoadQueued, "new-game click cannot delete a queued load");
@@ -55,7 +55,7 @@ internal static class LobbyLoadRegression {
                 stage = 1;
             } else if (stage == 1 && Net.IsServer && !CharacterReadyGate.Blocked && ScavPlayer.ClientIdToPlayerDict.Count >= 2 && !Queued) {
                 Check(ScavPlayer.ClientIdToPlayerDict.Values.All(p => p.body == null), "ready lobby roster has no world bodies");
-                PreRunScript.instance.LoadRun();
+                PreRunScript.instance.LoadRun("", 0);
                 Check(SaveSystem.loadedRun && WorldMP.IsMenuLoadPending, "ready-client request retains load intent");
                 stage = 2;
             }

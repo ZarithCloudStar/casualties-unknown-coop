@@ -68,7 +68,7 @@ internal static class SaveCurrentLayerExit {
         if (Time.realtimeSinceStartup - loadTestStart < loadTestDelay) return;
         loadTestDone = true;
         log.l($"SAVE-EXIT: load test hook firing after {loadTestDelay}s");
-        PreRunScript.instance.LoadRun();
+        PreRunScript.instance.LoadRun("", 0);
     }
 
     internal static void DrawButton(float height) {

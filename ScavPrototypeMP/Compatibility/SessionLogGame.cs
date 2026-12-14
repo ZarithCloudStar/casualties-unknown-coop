@@ -16,7 +16,7 @@ internal static class SessionLogGame {
         try {
             string protocol = "V" + Application.version.TrimStart('v', 'V') + "_MPv" + BuildInfo.NETWORK_VERSION;
             string fallbackFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + "Low",
-                "Orsoniks", "CasualtiesUnknown", "mp_save", "logs");
+                "Orsoniks", "CasualtiesUnknown", ".coop4", "logs");
             string folder = null;
             try {
                 if (Path.IsPathRooted(Paths.GameRootPath)) folder = Path.Combine(Paths.GameRootPath, "logs");

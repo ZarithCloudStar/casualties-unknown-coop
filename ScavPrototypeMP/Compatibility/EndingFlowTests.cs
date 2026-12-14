@@ -72,7 +72,7 @@ internal static class EndingFlowTests {
                 startingWorld = true;
                 if (DropChipRegression.Reloading) ChipState.Choose(true); // conflicting lobby draft must not overwrite saved host=false
                 else if (Scenario.Contains("host-unchipped")) ChipState.Choose(true);
-                if (Scenario == "reload" || DropChipRegression.Reloading) PreRunScript.instance.LoadRun(); else PreRunScript.instance.StartRun();
+                if (Scenario == "reload" || DropChipRegression.Reloading) PreRunScript.instance.LoadRun("", 0); else PreRunScript.instance.StartRun();
             }
         }
         if (!Net.IsRunning || !Util.IsWorldGenerated() || ScavPlayer.LocalPlayer?.body == null) return;

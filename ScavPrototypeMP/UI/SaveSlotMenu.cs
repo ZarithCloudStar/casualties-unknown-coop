@@ -1,302 +1,256 @@
 #if FULLGAME
-using CasualtiesTogetherUtils;
-using HarmonyLib;
 using System;
+using System.Reflection;
+using System.Threading.Tasks;
+using HarmonyLib;
 using UnityEngine;
 using UnityEngine.EventSystems;
-using UnityEngine.UI;
+using CasualtiesTogetherUtils;
+using Mode = Together.SlotPicker.Mode;
 
 namespace Together;
 
-internal enum SaveSlotMode { Multiplayer, SinglePlayer }
-
 internal static class SaveSlotMenu {
-    sealed class Row {
-        internal SaveSlotStore.Head head;
-        internal string error;
-    }
-    static Row[] rows;
-    static bool load, confirmed, transferSource, transferReceive, requireExisting;
-    static SaveSlotMode mode = SaveSlotMode.Multiplayer;
-    static int selected;
-    static string name = "", error = "";
-    static Action<int, string> accept;
-    static object session;
-    static WorldGeneration world;
-    static GameObject blocker, previousSelection;
-    static Vector2 scroll;
+    static Action<int,string> accept;
+    static bool checkedLegacy, legacyCheckRequested;
+    static readonly FieldInfo StartedLoadingField = typeof(PreRunScript).GetField("startedLoading",
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    static string message;
+    static SlotPicker picker;
+    static OfficialSaveList listView;
+    static bool clearFocus;
     static Vector2 detailsScroll;
-    internal static bool IsOpen => accept != null || !string.IsNullOrEmpty(error);
-    internal static bool IsTransferOpen => IsOpen && (transferSource || transferReceive);
-    static SaveSlotStore PageStore => mode == SaveSlotMode.SinglePlayer ? SpSaveSlots.Store : SaveSlots.Store;
-
-    internal static void Open(bool loading, Action<int, string> onAccept) {
-        if (!Net.IsServer || !Net.IsRunning || IsOpen) return;
-        OpenCore(SaveSlotMode.Multiplayer, loading, onAccept, false, false, false);
+    static LegacyMigration migration;
+    static Task work;
+    internal static bool IsOpen => migration != null || accept != null || message != null;
+    internal static bool IsTransferOpen => picker?.Transfer == true;
+    internal static void Open(bool load, Action<int,string> callback) => OpenPage(load ? Mode.Load : Mode.Save, callback);
+    internal static void OpenTransferSource(Action<int,string> callback) => OpenPage(Mode.Send, callback);
+    internal static void OpenTransferReceive(Action<int,string> callback) => OpenPage(Mode.Receive, callback);
+    static void OpenPage(Mode page, Action<int,string> callback) {
+        if (IsOpen || callback == null) return;
+        picker = new SlotPicker(page, SaveSlots.Store.MenuHeads());
+        accept = callback;
+        detailsScroll = Vector2.zero;
     }
-
-    internal static void Open(SaveSlotMode pageMode, bool loading, Action<int, string> onAccept) {
-        if (IsOpen) return;
-        if (pageMode == SaveSlotMode.Multiplayer) {
-            if (!Net.IsServer || !Net.IsRunning) return;
-        } else {
-            if (!SpSaveSlots.Enabled || Net.IsRunning) return;
-            SpSaveSlots.Ensure();
-        }
-        OpenCore(pageMode, loading, onAccept, false, false, false);
+    static void ClosePicker() {
+        accept = null;
+        picker = null;
+        listView?.Dispose();
+        listView = null;
+        clearFocus = false;
     }
-
-    internal static void OpenTransferSource(Action<int, string> onAccept) {
-        if (!Net.IsServer || !Net.IsRunning || IsOpen) return;
-        OpenCore(SaveSlotMode.Multiplayer, false, onAccept, true, false, true);
+    internal static void ShowError(string text) {
+        if (!Net.IsDedicatedServer) message = text;
     }
-
-    internal static void OpenTransferReceive(Action<int, string> onAccept) {
-        if (!Net.IsClient || !Net.IsRunning || IsOpen) return;
-        OpenCore(SaveSlotMode.Multiplayer, false, onAccept, false, true, false);
+    static bool MigrationMenuReady() {
+        PreRunScript pre = PreRunScript.instance;
+        if (!Util.IsInMainMenu() || pre == null || !UIMainMenu.IsOpen()) return false;
+        if (pre.contentWarning != null && pre.contentWarning.activeSelf) return false;
+        if (pre.tutorialWarning != null && pre.tutorialWarning.activeSelf) return false;
+        if (pre.creditsScreen != null && pre.creditsScreen.activeSelf) return false;
+        if (ScrollableText.textExists) return false;
+        if (StartedLoadingField != null && StartedLoadingField.GetValue(pre) is true) return false;
+        return true;
     }
-
-    static void OpenCore(SaveSlotMode pageMode, bool loading, Action<int, string> onAccept, bool source, bool receive, bool existing) {
-        mode = pageMode;
-        if (mode == SaveSlotMode.SinglePlayer) SpSaveSlots.Ensure(); else SaveSlots.Ensure();
-        rows = new Row[SaveSlotStore.Count];
-        for (int i = 0; i < SaveSlotStore.Count; i++) {
-            rows[i] = new Row();
-            try { rows[i].head = PageStore.Read(i + 1); }
-            catch (Exception ex) { rows[i].error = "存档损坏或不可读取"; log.error($"SLOTS: inspect slot={i + 1}: {ex}"); }
-        }
-        load = loading; transferSource = source; transferReceive = receive; requireExisting = existing;
-        selected = 0; confirmed = false; scroll = detailsScroll = Vector2.zero;
-        name = ""; error = ""; accept = onAccept;
-        session = mode == SaveSlotMode.SinglePlayer
-            ? (object)PreRunScript.instance
-            : (Net.IsServer ? Net.ServerEntityManager : Net.ClientEntityManager);
-        // SP load lives in the menu; SP save lives in the world. Use the
-        // matching token so a scene/world change closes the right page.
-        world = mode == SaveSlotMode.SinglePlayer && loading ? null : WorldGeneration.world;
-        BlockCanvas();
-        log.l("SLOTS: opened " + (mode == SaveSlotMode.SinglePlayer ? "singleplayer " : "") + (transferSource ? "transfer source" : transferReceive ? "transfer receive" : load ? "load" : "save") + " selector");
+    internal static void OnMultiplayerMenuOpened() {
+        if (!checkedLegacy) legacyCheckRequested = true;
     }
-    static void BlockCanvas() {
-        if (blocker != null) return;
-        previousSelection = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
-        if (EventSystem.current != null) EventSystem.current.SetSelectedGameObject(null);
-        blocker = new GameObject("SaveSlotInputBlocker", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
-        var canvas = blocker.GetComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay; canvas.sortingOrder = short.MaxValue;
-        var panel = new GameObject("遮挡底层按钮", typeof(RectTransform), typeof(Image));
-        panel.transform.SetParent(blocker.transform, false);
-        var rect = panel.GetComponent<RectTransform>();
-        rect.anchorMin = Vector2.zero; rect.anchorMax = Vector2.one; rect.offsetMin = rect.offsetMax = Vector2.zero;
-        panel.GetComponent<Image>().color = Color.black;
+    static void CheckLegacy() {
+        legacyCheckRequested = false;
+        checkedLegacy = true;
+        try {
+            var candidate = new LegacyMigration(SaveSlots.Store, folder => SaveSlots.ValidateCore(folder, _ => {}));
+            if (candidate.Needed) migration = candidate;
+        } catch (Exception e) { ShowError("旧档检测失败 " + e.Message); }
     }
-    internal static void ShowError(string message) {
-        if (!SaveSlots.Enabled || (!Net.IsServer && !transferReceive)) return;
-        ShowErrorCore(SaveSlotMode.Multiplayer, message);
-    }
-    internal static void ShowError(SaveSlotMode pageMode, string message) {
-        if (pageMode == SaveSlotMode.SinglePlayer) {
-            if (!SpSaveSlots.Enabled || Net.IsRunning) return;
-        } else if (!SaveSlots.Enabled || (!Net.IsServer && !transferReceive)) return;
-        ShowErrorCore(pageMode, message);
-    }
-    static void ShowErrorCore(SaveSlotMode pageMode, string message) {
-        mode = pageMode;
-        error = message;
-        session = pageMode == SaveSlotMode.SinglePlayer
-            ? (object)PreRunScript.instance
-            : (Net.IsServer ? Net.ServerEntityManager : Net.ClientEntityManager);
-        world = WorldGeneration.world;
-        BlockCanvas();
-    }
-    static void Close() {
-        accept = null; error = ""; rows = null; selected = 0;
-        transferSource = transferReceive = requireExisting = false;
-        if (blocker != null) UnityEngine.Object.Destroy(blocker);
-        blocker = null;
-        if (EventSystem.current != null && previousSelection != null && previousSelection.activeInHierarchy)
-            EventSystem.current.SetSelectedGameObject(previousSelection);
-        previousSelection = null;
-    }
+    static void DeferMigration() => migration = null;
     internal static void Tick() {
-        if (!IsOpen) return;
-        if (mode == SaveSlotMode.SinglePlayer) {
-            if (Net.IsRunning) { Close(); return; }
-            if (world != null) {
-                if (!ReferenceEquals(world, WorldGeneration.world)) Close();
-            } else if (!ReferenceEquals(session, PreRunScript.instance)) Close();
+        if (legacyCheckRequested && !DedicatedServer.Active && !Net.IsRunning &&
+            MigrationMenuReady() && !IsOpen && !UpdateChecker.PopupOpen) CheckLegacy();
+        if (work != null && work.IsCompleted) {
+            var error = work.Exception;
+            work = null;
+            if (error == null) { message = migration.Step; migration = null; }
+            else message = migration.Step + "\n" + error.GetBaseException().Message + "\n原档保留。关闭后可重试。";
+        }
+        if (accept != null && !Net.IsRunning && !IsTransferOpen) ClosePicker();
+    }
+    static void MigrationPanel() {
+        GUILayout.Label("旧存档迁移到 1.1");
+        if (work != null) { GUILayout.Label(migration.Step ?? "准备备份…"); return; }
+        GUILayout.Label("发现旧存档。先校验备份，再新增官方单人档和多人存档。旧目录保持不变。");
+        if (GUILayout.Button("备份并迁移")) {
+            work = Task.Run(() => migration.Run());
             return;
         }
-        object currentSession = Net.IsServer ? Net.ServerEntityManager : Net.ClientEntityManager;
-        if ((!Net.IsServer && !transferReceive) || !Net.IsRunning || !ReferenceEquals(session, currentSession) || !ReferenceEquals(world, WorldGeneration.world)) Close();
+        if (GUILayout.Button("稍后（下次启动）")) DeferMigration();
     }
-    internal static void Draw() {
-        if (!IsOpen) return;
-        if (mode == SaveSlotMode.Multiplayer && ((!Net.IsServer && !transferReceive) || !Net.IsRunning)) return;
-        if (mode == SaveSlotMode.SinglePlayer && Net.IsRunning) return;
-        bool enabled = GUI.enabled;
-        try {
-            GUI.enabled = true;
-            Rect panel = MenuDialogUI.Panel(1080, 740, out float scale);
-            float pad = Mathf.Max(12, 22 * scale), gap = Mathf.Max(8, 14 * scale);
-            Rect area = new Rect(panel.x + pad, panel.y + pad, panel.width - pad * 2, panel.height - pad * 2);
-            var title = MenuDialogUI.Text(scale, 1.3f);
-            var body = MenuDialogUI.Text(scale);
-            var muted = MenuDialogUI.Text(scale, .85f, MenuDialogUI.Muted);
-            if (accept == null) {
-                float yError = MenuDialogUI.Label(area, area.y, "存档操作提示", title);
-                MenuDialogUI.Label(area, yError + gap, error, body);
-                if (MenuDialogUI.Button(new Rect(area.xMax - 140 * scale, area.yMax - 42 * scale, 140 * scale, 42 * scale), "关闭", scale)) Close();
-                return;
-            }
-            string heading = mode == SaveSlotMode.SinglePlayer
-                ? (Lang.Get("sp_save_title", true) ?? "单人存档")
-                : transferSource ? "发送多人存档" : transferReceive ? "保存接收的多人存档" : load ? "继续探险" : "保存并退出";
-            string hint = mode == SaveSlotMode.SinglePlayer
-                ? (Lang.Get("sp_save_hint", true) ?? "选择存档槽位，保存或读取单人进度。")
-                : transferSource ? "选择要发送给新主机的存档槽位" : transferReceive ? "选择一个槽位保存对方发送的存档" : load ? "选择存档槽位，确认后继续旅程" : "选择存档槽位，为这段旅程命名";
-            float y = MenuDialogUI.Label(area, area.y, heading, title);
-            y = MenuDialogUI.Label(area, y + gap * .4f, hint, muted);
-            float buttonHeight = Mathf.Max(34, body.fontSize * 1.9f);
-            Rect footer = new Rect(area.x, area.yMax - buttonHeight, area.width, buttonHeight);
-            Rect content = new Rect(area.x, y + gap, area.width, Mathf.Max(40, footer.y - gap - y - gap));
-            bool columns = content.width >= 650;
-            Rect list = columns ? new Rect(content.x, content.y, content.width * .55f - gap, content.height) :
-                new Rect(content.x, content.y, content.width, content.height * .53f - gap);
-            Rect detail = columns ? new Rect(list.xMax + gap, content.y, content.xMax - list.xMax - gap, content.height) :
-                new Rect(content.x, list.yMax + gap, content.width, content.yMax - list.yMax - gap);
-            DrawRows(list, scale, body, muted, gap);
-            DrawDetails(detail, scale, body, muted, gap);
-            float cancelWidth = Mathf.Min(180 * scale, footer.width * .3f);
-            bool cancel = MenuDialogUI.Button(new Rect(footer.x, footer.y, cancelWidth, footer.height), "取消", scale);
-            string action = transferSource ? "选择此存档" : transferReceive ? (confirmed ? "确认覆盖并保存" : "保存到此槽位") : load ? "确认加载" : confirmed ? "确认覆盖并退出" :
-                selected > 0 && (rows[selected - 1].head != null || rows[selected - 1].error != null) ? "覆盖此槽位…" : "新建并退出";
-            bool submit = MenuDialogUI.Button(new Rect(footer.x + cancelWidth + gap, footer.y, footer.width - cancelWidth - gap, footer.height), action, scale, selected != 0, selected != 0);
-            if (cancel) { Close(); return; }
-            if (submit) Submit();
-        } finally { GUI.enabled = enabled; }
+    static string SavedTime(SlotMeta meta) {
+        if (meta.savedAtUnix <= 0) return "时间未知";
+        try { return DateTimeOffset.FromUnixTimeSeconds(meta.savedAtUnix).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss"); }
+        catch (ArgumentOutOfRangeException) { return "时间未知"; }
     }
-    static string SavedTime(SaveSlotStore.Meta meta, bool full = false) {
-        try { return DateTimeOffset.FromUnixTimeSeconds(meta.savedAtUnix).LocalDateTime.ToString(full ? "yyyy-MM-dd HH:mm:ss" : "MM-dd HH:mm"); }
-        catch { return "时间未知"; }
+    static string Players(SlotHead head) {
+        int count = head.meta.playerCount > 0 ? head.meta.playerCount : head.players?.Length ?? 0;
+        return count > 0 ? $"{count} 人" : "人数未知";
     }
-    static void DrawRows(Rect area, float scale, GUIStyle body, GUIStyle muted, float gap) {
-        float width = area.width - 18;
-        float pad = Mathf.Max(8, 12 * scale);
-        var names = new string[5]; var summaries = new string[5]; var versions = new string[5]; var heights = new float[5];
-        float total = 0;
-        for (int i = 0; i < 5; i++) {
-            var meta = rows[i].head?.meta;
-            names[i] = $"{i + 1:00}   " + (meta?.name ?? rows[i].error ?? "空槽位");
-            summaries[i] = meta == null ? (rows[i].error == null ? "可新建 · 暂无存档" : "不可加载 · 可确认覆盖") :
-                $"{SavedTime(meta)}   第 {meta.layer} 层 · {meta.playerCount} 人";
-            versions[i] = meta == null ? (load ? "请选择已有存档" : "选择后输入名称") : $"{meta.modVersion} / {meta.buildTag} · 可覆盖";
-            heights[i] = pad * 2 + MenuDialogUI.TextHeight(names[i], body, width - pad * 2) +
-                MenuDialogUI.TextHeight(summaries[i], muted, width - pad * 2) + MenuDialogUI.TextHeight(versions[i], muted, width - pad * 2);
-            total += heights[i] + gap * .6f;
+    static string Title(SlotHead head) => SaveSlotStore.CleanName(head.meta.name).Replace('\n',' ').Replace('\r',' ');
+    static void SelectRow(SlotHead head) {
+        picker.Select(head);
+        detailsScroll = Vector2.zero;
+        clearFocus = true; // GUI.FocusControl must run inside OnGUI.
+    }
+    internal static bool AllowEvents(EventSystem events) {
+        if (!IsOpen) return true;
+        bool visible = message == null && !UpdateChecker.PopupOpen && !JoinModNotice.IsOpen &&
+            !ReturnToSingleplayerUI.IsOpen && !LoadReconnectLoading.BlocksInput;
+        return listView?.AllowEvents(events, visible) == true;
+    }
+
+    // IMGUI normally paints the entire panel over screen-space canvases.
+    // Leave the native viewport uncovered, including the scrollbar.
+    static void Backdrop(Rect panel, Rect list) {
+        var fill = new Color(.025f, .03f, .045f, .96f);
+        MenuDialogUI.Fill(Rect.MinMaxRect(panel.x, panel.y, panel.xMax, list.y), fill);
+        MenuDialogUI.Fill(Rect.MinMaxRect(panel.x, list.yMax, panel.xMax, panel.yMax), fill);
+        MenuDialogUI.Fill(Rect.MinMaxRect(panel.x, list.y, list.x, list.yMax), fill);
+        MenuDialogUI.Fill(Rect.MinMaxRect(list.xMax, list.y, panel.xMax, list.yMax), fill);
+        MenuDialogUI.Box(panel, Color.clear, new Color(.65f, .67f, .7f));
+        UIBullshit.CheckCursorOverlap(new Rect(0, 0, Screen.width, Screen.height));
+    }
+    static void Details(Rect area, float scale, float gap) {
+        MenuDialogUI.Box(area, new Color(.04f,.045f,.06f), new Color(.27f,.29f,.32f));
+        var head = picker.Selected;
+        var title = MenuDialogUI.Text(scale, 1.1f);
+        var body = MenuDialogUI.Text(scale);
+        var muted = MenuDialogUI.Text(scale, .85f, MenuDialogUI.Muted);
+        var accent = MenuDialogUI.Text(scale, .9f, MenuDialogUI.Accent);
+        var view = new Rect(area.x + gap, area.y + gap, area.width - gap * 2, area.height - gap * 2);
+        float width = view.width - 18;
+        string caption = head != null ? $"槽位 {head.slot:00}" : picker.Writing ? "空槽位" : "存档详情";
+        string heading = head != null ? Title(head) : picker.Writing ? "新建多人存档" : "尚无可用存档";
+        string info;
+        if (head == null) {
+            info = picker.Writing ? "保存到新槽位，保留所有已有存档。" : "主机保存进度后，存档会出现在左侧列表中。";
+        } else {
+            var m = head.meta;
+            info = $"保存时间   {SavedTime(m)}\n层数   第 {m.layer+1} 层\n玩家   {Players(head)}\n主机   {m.hostName ?? "未记录"}\n模组版本   {m.modVersion ?? "未记录"}";
+            if (!string.IsNullOrWhiteSpace(m.buildTag)) info += "\n构建   " + m.buildTag;
         }
-        scroll = GUI.BeginScrollView(area, scroll, new Rect(0, 0, width, total));
+        bool edit = picker.Page == Mode.Save;
+        string note = picker.Confirming ? "再次确认将覆盖此存档。" : head != null && picker.Writing ? "此槽位已有存档，覆盖前需再次确认。" : "";
+        float fieldHeight = Mathf.Max(36, body.fontSize * 1.9f);
+        float total = MenuDialogUI.TextHeight(caption, accent, width) + MenuDialogUI.TextHeight(heading, title, width)
+            + MenuDialogUI.TextHeight(info, body, width) + MenuDialogUI.TextHeight(note, accent, width) + 6 * gap
+            + (edit ? MenuDialogUI.TextHeight("存档名称", muted, width) + fieldHeight : 0);
+        var content = new Rect(0, 0, width, total);
+        detailsScroll = GUI.BeginScrollView(view, detailsScroll, content);
         try {
-            float y = 0;
-            for (int i = 0; i < 5; i++) {
-                var row = rows[i]; var meta = row.head?.meta;
-                var card = new Rect(0, y, width, heights[i]);
-                bool usable = transferSource ? meta != null : !load || meta != null;
-                if (selected == i + 1) {
-                    MenuDialogUI.Box(card, new Color(.13f, .12f, .09f), MenuDialogUI.Accent);
-                    MenuDialogUI.Fill(new Rect(card.x, card.y, 3, card.height), MenuDialogUI.Accent);
-                }
-                bool click = MenuDialogUI.Button(card, "", scale, usable, selected == i + 1);
-                if (selected == i + 1) MenuDialogUI.Fill(new Rect(card.x, card.y, 3, card.height), MenuDialogUI.Accent);
-                var textArea = new Rect(card.x + pad, card.y + pad, card.width - pad * 2, card.height - pad * 2);
-                var nameStyle = usable ? body : muted;
-                float line = MenuDialogUI.Label(textArea, textArea.y, names[i], nameStyle);
-                line = MenuDialogUI.Label(textArea, line, summaries[i], muted);
-                MenuDialogUI.Label(textArea, line, versions[i], muted);
-                if (click) {
-                    selected = i + 1; confirmed = false; error = ""; detailsScroll = Vector2.zero;
-                    name = meta?.name ?? $"第{WorldGeneration.world?.biomeDepth ?? 1}层存档";
-                }
-                y += heights[i] + gap * .6f;
+            float y = MenuDialogUI.Label(content, 0, caption, accent);
+            y = MenuDialogUI.Label(content, y + gap / 2, heading, title);
+            MenuDialogUI.Fill(new Rect(0, y + gap, width, 1), new Color(.3f,.32f,.36f));
+            y = MenuDialogUI.Label(content, y + gap * 2, info, body);
+            if (edit) {
+                y = MenuDialogUI.Label(content, y + gap, "存档名称", muted);
+                var field = MenuDialogUI.Text(scale, 1, Color.white, false);
+                field.clipping = TextClipping.Clip;
+                field.alignment = TextAnchor.MiddleLeft;
+                field.padding = new RectOffset(8,8,0,0);
+                var box = new Rect(0,y + gap / 2,width,fieldHeight);
+                MenuDialogUI.Box(box, Color.black, MenuDialogUI.Muted);
+                picker.Edit(GUI.TextField(box, picker.Name, 48, field));
+                y = box.yMax;
             }
+            if (note.Length > 0) MenuDialogUI.Label(content, y + gap, note, accent);
         } finally { GUI.EndScrollView(); }
     }
-    static void DrawDetails(Rect area, float scale, GUIStyle body, GUIStyle muted, float gap) {
-        MenuDialogUI.Box(area, new Color(.04f, .045f, .06f), new Color(.27f, .29f, .32f));
-        float pad = Mathf.Max(8, 14 * scale);
-        GUILayout.BeginArea(new Rect(area.x + pad, area.y + pad, area.width - pad * 2, Mathf.Max(1, area.height - pad * 2)));
-        try {
-            detailsScroll = GUILayout.BeginScrollView(detailsScroll);
-            try {
-                GUILayout.Label(selected == 0 ? "存档信息" : $"槽位 {selected:00}", MenuDialogUI.Text(scale, 1.1f));
-                GUILayout.Space(gap);
-                if (selected == 0) {
-                    GUILayout.Label(transferSource ? "选择一个已有存档发送给对方。" : transferReceive ? "选择一个槽位保存对方发送的存档。\n已有存档需要确认后才会覆盖。" : load ? "选择一个已有存档，查看详情。\n空槽位无法加载。" : "选择一个槽位保存当前旅程。\n已有存档需再次确认后才会覆盖。", body);
-                } else {
-                    var row = rows[selected - 1]; var meta = row.head?.meta;
-                    GUILayout.Label(meta?.name ?? row.error ?? "空槽位", body);
-                    if (meta != null) {
-                        GUILayout.Label($"保存时间：{SavedTime(meta, true)}\n层数：{meta.layer}   玩家：{meta.playerCount}\n主机：{meta.hostName}", muted);
-                        GUILayout.Space(gap);
-                        GUILayout.Label($"模组版本：{meta.modVersion}\n构建：{meta.buildTag}", muted);
-                    }
-                    GUILayout.Space(gap);
-                    if (!load && !transferSource && !transferReceive) {
-                        GUILayout.Label("存档名称", body);
-                        var field = MenuDialogUI.Text(scale, 1, Color.white, false);
-                        field.normal.background = GUI.skin.textField.normal.background;
-                        field.focused.background = GUI.skin.textField.focused.background;
-                        field.padding = new RectOffset(8, 8, 4, 4);
-                        string edited = GUILayout.TextField(name, 64, field, GUILayout.Height(Mathf.Max(32, body.fontSize * 1.9f)));
-                        if (edited != name) { name = edited; confirmed = false; }
-                        GUILayout.Label("最多 24 字；非法字符会自动去除。", muted);
-                    } else if ((load || transferReceive) && meta != null && (meta.modVersion != Plugin.MOD_VERSION || meta.buildTag != KSteam.GetModBuildTag()))
-                        GUILayout.Label("版本或构建与本机不同，可能导致不同步。确认后仍可加载。", MenuDialogUI.Text(scale, .9f, MenuDialogUI.Accent));
-                    if (confirmed) {
-                        GUILayout.Space(gap);
-                        string confirmText = transferReceive ? $"确认覆盖「{meta?.name ?? row.error}」？\n点击下方“确认覆盖并保存”后提交。" : $"确认覆盖「{meta?.name ?? row.error}」？\n点击下方“确认覆盖并退出”后提交。";
-                        GUILayout.Label(confirmText, MenuDialogUI.Text(scale, 1, MenuDialogUI.Accent));
-                    }
-                }
-                if (!string.IsNullOrEmpty(error)) { GUILayout.Space(gap); GUILayout.Label(error, MenuDialogUI.Text(scale, 1, MenuDialogUI.Accent)); }
-            } finally { GUILayout.EndScrollView(); }
-        } finally { GUILayout.EndArea(); }
+    static void Picker() {
+        if (listView?.Alive != true) listView = new OfficialSaveList(picker, SelectRow);
+        if (clearFocus) {
+            GUI.FocusControl(null);
+            clearFocus = false;
+        }
+        Rect panel = MenuDialogUI.PanelBounds(1080, 740, out float scale);
+        float pad = Mathf.Max(10,22 * scale), gap = Mathf.Max(7,14 * scale);
+        var area = new Rect(panel.x + pad, panel.y + pad, panel.width - 2 * pad, panel.height - 2 * pad);
+        var body = MenuDialogUI.Text(scale, 1, Color.white, false);
+        var muted = MenuDialogUI.Text(scale, .82f, MenuDialogUI.Muted, false);
+        body.clipping = muted.clipping = TextClipping.Clip;
+        var (title, hint, action) = picker.Page switch {
+            Mode.Load => ("继续探险", "选择多人存档，查看详情后继续。", "确认读取"),
+            Mode.Send => ("主机移交", "选择要交给新主机的多人存档。", "确认选择"),
+            Mode.Receive => ("接收多人存档", "选择保存位置，确认后接收主机移交。", "接收并保存"),
+            _ => ("保存并退出", "新建存档，或选择已有进度进行覆盖。", "新建并保存")
+        };
+        var heading = MenuDialogUI.Text(scale, 1.3f);
+        float hintY = area.y + MenuDialogUI.TextHeight(title, heading, area.width) + gap * .35f;
+        float y = hintY + MenuDialogUI.TextHeight(hint, muted, area.width) + gap;
+        float height = Mathf.Max(34, body.fontSize * 2);
+        var footer = new Rect(area.x, area.yMax - height, area.width, height);
+        var list = new Rect(area.x, y, area.width * .55f - gap, footer.y - gap - y);
+        listView.Place(list);
+        Backdrop(panel, list);
+        MenuDialogUI.Label(area, area.y, title, heading);
+        MenuDialogUI.Label(area, hintY, hint, muted);
+        if (picker.RowCount == 0) MenuDialogUI.Label(list, list.y, "暂无多人存档", muted);
+        Details(new Rect(list.xMax + gap, y, area.xMax - list.xMax - gap, list.height), scale, gap);
+        if (picker.Writing && picker.Selected != null) action = picker.Confirming ? "确认覆盖并保存" : "覆盖此存档…";
+        float cancel = footer.width * .23f;
+        if (MenuDialogUI.Button(new Rect(footer.x, footer.y, cancel, height), "取消", scale)) { ClosePicker(); return; }
+        if (MenuDialogUI.Button(new Rect(footer.x + cancel + gap, footer.y, footer.width - cancel - gap, height),
+            action, scale, picker.CanSubmit, true)) Submit();
     }
     static void Submit() {
+        if (!picker.Submit(SaveSlots.Store, out int slot, out string name)) return;
+        var callback = accept;
+        ClosePicker();
+        callback(slot, name);
+    }
+    internal static void Draw() {
+        if (accept != null && message == null) {
+            bool enabled = GUI.enabled;
+            try { GUI.enabled = true; Picker(); }
+            catch (Exception e) { ClosePicker(); message = e.Message; }
+            finally { GUI.enabled = enabled; }
+            return;
+        }
+        UIBullshit.CheckCursorOverlap(new Rect(0,0,Screen.width,Screen.height));
+        float w = Mathf.Min(Screen.width,560), h = Mathf.Min(Screen.height,460);
+        GUILayout.BeginArea(new Rect((Screen.width-w)/2,(Screen.height-h)/2,w,h), GUI.skin.box);
         try {
-            if (selected <= 0 || (transferSource && rows[selected - 1].head == null)) {
-                error = transferSource ? "请选择一个已有存档。" : "请选择存档槽位。";
-                return;
-            }
-            if (!load && !transferSource && !transferReceive) name = SaveSlotStore.CleanName(name);
-            bool overwrite = (transferReceive || (!load && !transferSource)) && (rows[selected - 1].head != null || rows[selected - 1].error != null);
-            if (overwrite && !confirmed) { confirmed = true; return; }
-            var action = accept; int slot = selected; string chosenName = name; bool allowClientTransfer = transferReceive;
-            object oldSession = session; var oldWorld = world; var pageMode = mode;
-            Close();
-            CharacterSelection.DeferUiAction("存档槽位确认", () => {
-                if (pageMode == SaveSlotMode.SinglePlayer) {
-                    if (Net.IsRunning) return;
-                    if (oldWorld != null) {
-                        if (!ReferenceEquals(oldWorld, WorldGeneration.world)) return;
-                    } else if (!ReferenceEquals(oldSession, PreRunScript.instance)) return;
-                    try { action(slot, chosenName); }
-                    catch (Exception ex) { SpSaveSlots.Report("存档操作失败，原存档已保留，请重试。", ex); }
-                    return;
-                }
-                object currentSession = Net.IsServer ? Net.ServerEntityManager : Net.ClientEntityManager;
-                if ((!Net.IsServer && !allowClientTransfer) || !Net.IsRunning || !ReferenceEquals(oldSession, currentSession) || !ReferenceEquals(oldWorld, WorldGeneration.world)) return;
-                try { action(slot, chosenName); }
-                catch (Exception ex) { SaveSlots.Report("存档操作失败，原存档已保留，请重试。", ex); }
-            });
-        } catch (Exception ex) { error = ex.Message; }
+            if (message != null) {
+                GUILayout.Label(message);
+                if (GUILayout.Button("关闭")) message = null;
+            } else if (migration != null) MigrationPanel();
+        } catch (Exception e) { message = e.Message; }
+        finally { GUILayout.EndArea(); }
     }
 }
 
 [HarmonyPatch(typeof(Plugin), "Update")]
 internal static class SaveSlotMenuTick {
-    static void Postfix() { SaveSlotMenu.Tick(); SaveSlots.Tick(); SpSaveSlots.Tick(); }
+    static void Postfix() {
+        SaveSlots.Tick();
+        SaveSlotMenu.Tick();
+    }
+}
+[HarmonyPatch(typeof(EventSystem), "Update")]
+internal static class SaveSlotMenuEvents {
+    static bool Prefix(EventSystem __instance) => SaveSlotMenu.AllowEvents(__instance);
+}
+// Native menu icons also poll raw mouse input outside the EventSystem.
+[HarmonyPatch(typeof(AdaptiveButton), "Update")]
+internal static class SaveSlotMenuButtons {
+    static bool Prefix() => !SaveSlotMenu.IsOpen;
 }
 [HarmonyPatch(typeof(PlayerCamera), nameof(PlayerCamera.HandleInput))]
-internal static class SaveSlotMenuInput { static bool Prefix() => !SaveSlotMenu.IsOpen && !UpdateChecker.PopupOpen; }
+internal static class SaveSlotMenuInput {
+    [HarmonyPriority(Priority.First)]
+    static bool Prefix(PlayerCamera __instance) {
+        if (!SaveSlotMenu.IsOpen) return !UpdateChecker.PopupOpen;
+        if (__instance.body != null) __instance.body.moveDir = Vector2.zero;
+        return false;
+    }
+}
 #endif

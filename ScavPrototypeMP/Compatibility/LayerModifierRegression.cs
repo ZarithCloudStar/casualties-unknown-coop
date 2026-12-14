@@ -83,7 +83,7 @@ internal static class LayerModifierRegression {
         if (legacy) { header.Remove("MODIFIER"); File.WriteAllText(path, header.ToString()); }
         Signal("saved");
         yield return new WaitUntil(() => LobbyReady);
-        PreRunScript.instance.LoadRun();
+        PreRunScript.instance.LoadRun("", 0);
         yield return new WaitUntil(() => Ready && WorldGeneration.world != world && !DeferredPlayerSaveRestore.InProgress);
         Check(WorldGeneration.world.biomeDepth == depth && WorldSnapshotTransfer.Applied, "host restored the same layer from terrain snapshot");
         CheckEffect("after load", legacy ? -1 : Index);

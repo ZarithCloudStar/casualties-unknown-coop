@@ -278,7 +278,7 @@ namespace Together
             else if (!Util.IsInMainMenu()) throw new InvalidOperationException("Lobby transfer requires the main menu.");
             if (requestedMode == TransferMode.LobbyWithSave) {
 #if FULLGAME
-                if (!SaveSlots.Enabled || savedSlot < 1 || savedSlot > SaveSlotStore.Count || SaveSlots.Store.Read(savedSlot) == null)
+                if (!SaveSlots.Enabled || savedSlot < 1 || SaveSlots.Store.Read(savedSlot) == null)
                     throw new InvalidOperationException("Choose an existing save slot before transferring the expedition.");
 #else
                 throw new InvalidOperationException("Save transfer is unavailable in the demo.");
@@ -329,7 +329,7 @@ namespace Together
             if (!IsCurrentOffer(token)) throw new InvalidOperationException("This offer is no longer available.");
             if (yes && IncludesSave) {
 #if FULLGAME
-                if (savedSlot < 1 || savedSlot > SaveSlotStore.Count) throw new InvalidOperationException("Choose a save slot before accepting the transfer.");
+                if (savedSlot < 1) throw new InvalidOperationException("Choose a save slot before accepting the transfer.");
 #else
                 throw new InvalidOperationException("Save transfer is unavailable in the demo.");
 #endif
@@ -488,7 +488,7 @@ namespace Together
                     // Use the normal saved-run path only after all lobby arrivals.
                     // Release the start gate before invoking the game's load hooks.
                     phase = Phase.Idle;
-                    try { PreRunScript.instance.LoadRun(); }
+                    try { PreRunScript.instance.LoadRun("", 0); }
                     catch (Exception ex) { Say("Automatic resume failed: " + ex.Message + ". Your transferred save is preserved. Select Resume Expedition."); }
                 }
                 else if (Time.realtimeSinceStartupAsDouble > autoResumeDeadline)

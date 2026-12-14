@@ -926,6 +926,9 @@ return
 ;
 }
 static void Postfix() {
+#if FULLGAME
+if (SaveSlotMenu.IsOpen) return;
+#endif
 if (UIInGame.SpectatorModeActive) return;
 if (Net.IsRunning) {
 

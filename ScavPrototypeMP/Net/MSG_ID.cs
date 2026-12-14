@@ -260,6 +260,9 @@ public enum NetmsgId : byte {
     CLIENT_CrystalEffect = ___14,
     SERVER_ProsthesisRepair = ___24,
     CLIENT_GuardShotVisual = ___25,
+    // 0..49 remain outside the legacy NetmsgId range.
+    SERVER_CactusContact = 32,
+    CLIENT_CrystalShatter = 33,
 #endif
 
 }

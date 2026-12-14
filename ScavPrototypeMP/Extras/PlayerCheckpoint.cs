@@ -594,7 +594,7 @@ public static class PlayerCheckpoint {
             dict["GAMEVERSION"] = Application.version;
             dict["SAVEID"] = WoundView.view.cInfo[2];
             dict["LEVEL"] = midlevel;
-            // Rules are live lobby state; never persist them in a checkpoint.
+            dict["RULES"] = Multiplayer.rules;
             dict[AchievementBreakSync.SaveHeaderKey] = SteamManager.disableAchievements;
             dict["PLRCHARS"] = ScavPlayer.ClientIdToPlayerDict.Values.Where(p => p != null && p.body != null)
                 .ToDictionary(p => p.GetPersistentId(), p => p.body.charType);

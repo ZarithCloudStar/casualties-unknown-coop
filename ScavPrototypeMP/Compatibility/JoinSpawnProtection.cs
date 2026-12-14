@@ -96,7 +96,7 @@ internal static class JoinSpawnDrugVitalsPatch {
 [HarmonyPatch]
 internal static class JoinSpawnContactDamagePatch {
     static IEnumerable<MethodBase> TargetMethods() {
-        yield return AccessTools.Method(typeof(CactusScript), "OnCollisionEnter2D");
+        yield return AccessTools.Method(typeof(CactusScript), "OnCollisionStay2D");
         yield return AccessTools.Method(typeof(SawbladeScript), "OnCollisionEnter2D");
         yield return AccessTools.Method(typeof(SawbladeScript), "OnCollisionStay2D");
     }

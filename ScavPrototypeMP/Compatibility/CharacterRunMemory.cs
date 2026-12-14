@@ -15,7 +15,7 @@ namespace Together;
 // after a host restart) hits the same seed and is admitted silently.
 //
 // Stored beside the multiplayer save so deleting the save also forgets the picks:
-//   <persistentDataPath>/mp_save/character_choices.txt
+//   <persistentDataPath>/.coop4/session/character_choices.txt
 // Format:
 //   seed=<int>
 //   <seed>|<playerKey>|<chr>|<modUnchipped:0/1> (legacy three columns accepted)

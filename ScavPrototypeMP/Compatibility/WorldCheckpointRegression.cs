@@ -96,7 +96,7 @@ internal static class WorldCheckpointRegression {
         if (Net.IsServer && !starting && PreRunScript.instance != null && !CharacterReadyGate.Blocked &&
             CharacterLobby.HostChosen && CharacterLobby.MissingReadyCount == 0 && ScavPlayer.ClientIdToPlayerDict.Count >= (LoadOnly ? 1 : 2)) {
             starting = true;
-            if (LoadOnly) { PrepareLoadOnly(); PreRunScript.instance.LoadRun(); }
+            if (LoadOnly) { PrepareLoadOnly(); PreRunScript.instance.LoadRun("", 0); }
             else PreRunScript.instance.StartRun();
         }
         if (Util.IsWorldGenerated()) {
@@ -200,7 +200,7 @@ internal static class WorldCheckpointRegression {
             log.l($"[world-checkpoint-test] legacy v2 fixture backgroundsInactive={doc.backgrounds.Count(b => !b.active)} objectsInactive={doc.objects.Count(o => !o.active)}");
         }
         reloading = true;
-        PreRunScript.instance.LoadRun();
+        PreRunScript.instance.LoadRun("", 0);
         running = false;
     }
     static IEnumerator Verify() {

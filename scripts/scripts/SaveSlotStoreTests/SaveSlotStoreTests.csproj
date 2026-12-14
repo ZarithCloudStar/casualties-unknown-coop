@@ -7,7 +7,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
-    <Compile Include="../../../ScavPrototypeMP/Compatibility/SaveSlotStore.cs" Link="SaveSlotStore.cs" />
+    <Compile Include="../../../CuSave/Shared/SaveSlotStore.cs" Link="SaveSlotStore.cs" />
+    <Compile Include="../../../CuSave/Shared/SavePolicy.cs" Link="SavePolicy.cs" />
+    <Compile Include="../../../CuSave/Shared/SavePreview.cs" Link="SavePreview.cs" />
+    <Compile Include="../../../CuSave.Contracts/Contracts.cs" Link="Contracts.cs" />
     <Reference Include="Newtonsoft.Json">
       <HintPath>$(BaseGamePath)\CasualtiesUnknown_Data\Managed\Newtonsoft.Json.dll</HintPath>
     </Reference>

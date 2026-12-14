@@ -1874,6 +1874,7 @@ var l = BepInEx.Bootstrap.Chainloader.PluginInfos.Values.ToList();
 var toremove_guids = new string[] {
 MyPluginInfo.PLUGIN_GUID,
 "dannad.krmultiupdater",
+                "cuport.save", // bundled service, never hot-load it via ModSync
 };
 
 l.RemoveAll(x => x.Metadata == null || toremove_guids.Contains(x.Metadata.GUID));

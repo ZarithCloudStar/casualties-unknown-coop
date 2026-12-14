@@ -25,6 +25,8 @@ internal sealed class CrystalSync : MonoBehaviour {
     bool sentAppearance;
     Color sentColor;
     float sentIntensity;
+    ulong sentStateHash;
+    bool staggerScheduled;
     float nextState, nextRequest, nextContact;
     uint revision, receivedRevision;
     bool received;
@@ -112,6 +114,13 @@ internal sealed class CrystalSync : MonoBehaviour {
             if (Time.unscaledTime >= nextState && HasState && (crystal != null || appearanceChanged) &&
                 NetObjectRegistry.TryGetSyncInfo(this, out var _)) {
                 nextState = Time.unscaledTime + 2f;
+                if (!staggerScheduled) {
+                    // Spread the first periodic checks across the two-second
+                    // window instead of making every crystal hash on the same
+                    // frame. Later checks keep that phase.
+                    nextState += (((uint)GetInstanceID() & 0x3FF) / 1024f) * 2f;
+                    staggerScheduled = true;
+                }
                 SendState(); // late join, range re-entry and lost entity creation recover here
             }
         } else {
@@ -289,28 +298,99 @@ internal sealed class CrystalSync : MonoBehaviour {
         var f = StateField(effect.GetType(), field);
         if (f != null) f.SetValue(effect, Convert.ChangeType(value, f.FieldType));
     }
-    internal Snapshot Capture() {
+    internal Snapshot Capture(bool bumpRevision = true) {
+        if (bumpRevision) revision++;
         if (crystal != null) size = crystal.crystalSize;
         var color = sprite.color;
         var heater = GetComponent<Heater>();
         var effects = crystal != null && crystal.effects != null ? crystal.effects : new List<CrystalEffect>();
-        return new Snapshot { revision = ++revision, size = size,
+        return new Snapshot { revision = revision, size = size,
             color = new[] { color.r, color.g, color.b, color.a },
             lightIntensity = light.intensity,
             heaterTemp = heater != null ? heater.desiredTemp : 0, heaterStrength = heater != null ? heater.tempLerpStrength : 0,
             effects = effects.Select(e => new EffectState {
-                type = CrystalBehaviour.possibleEffects.FindIndex(f => f.factory().GetType() == e.GetType()),
-                values = Fields.Select(f => Read(e, f)).ToArray()
+                type = EffectTypeIndex(e),
+                values = Fields.Select(f => ReadNetwork(e, f)).ToArray()
             }).ToList() };
+    }
+    static readonly Dictionary<Type, int> EffectTypeIndices = new();
+    static int EffectTypeIndex(CrystalEffect effect) {
+        Type type = effect.GetType();
+        if (EffectTypeIndices.TryGetValue(type, out int index)) return index;
+        index = -1;
+        for (int i = 0; i < CrystalBehaviour.possibleEffects.Count; i++) {
+            if (CrystalBehaviour.possibleEffects[i].factory().GetType() == type) { index = i; break; }
+        }
+        EffectTypeIndices[type] = index;
+        return index;
+    }
+    // Burning/Electric natively subtract deltaTime without a lower bound. Only
+    // the networked value is clamped; the server's gameplay field stays exactly
+    // as the game simulates it. Otherwise these idle crystals change every tick
+    // and can never be skipped by the state hash.
+    static float NetworkValue(CrystalEffect effect, string field, float value) {
+        if (field == "cooldown" && (effect is CrystalBurning || effect is CrystalElectric))
+            return Mathf.Max(0f, value);
+        return value;
+    }
+    static float ReadNetwork(CrystalEffect effect, string field) => NetworkValue(effect, field, Read(effect, field));
+    static void Mix(ref ulong hash, uint value) {
+        hash ^= value;
+        hash *= 1099511628211UL;
+    }
+    // Cheap change detector: avoids Capture()/Json.NET for the large number of
+    // static special-effect crystals. It must mirror every field of Capture().
+    ulong StateHash() {
+        unchecked {
+            ulong hash = 14695981039346656037UL;
+            float currentSize = crystal != null ? crystal.crystalSize : size;
+            Mix(ref hash, (uint)currentSize.GetHashCode());
+            Color color = sprite.color;
+            Mix(ref hash, (uint)color.r.GetHashCode());
+            Mix(ref hash, (uint)color.g.GetHashCode());
+            Mix(ref hash, (uint)color.b.GetHashCode());
+            Mix(ref hash, (uint)color.a.GetHashCode());
+            Mix(ref hash, (uint)light.intensity.GetHashCode());
+            if (TryGetComponent(out Heater heater)) {
+                Mix(ref hash, (uint)heater.desiredTemp.GetHashCode());
+                Mix(ref hash, (uint)heater.tempLerpStrength.GetHashCode());
+            } else {
+                Mix(ref hash, 0); Mix(ref hash, 0);
+            }
+            var effects = crystal != null && crystal.effects != null ? crystal.effects : null;
+            if (effects == null) return hash;
+            Mix(ref hash, (uint)effects.Count);
+            foreach (var effect in effects) {
+                Mix(ref hash, (uint)EffectTypeIndex(effect));
+                foreach (string field in Fields) Mix(ref hash, (uint)ReadNetwork(effect, field).GetHashCode());
+            }
+            return hash;
+        }
     }
     internal void SendState(knetid? target = null) {
         if (!Net.IsServer || !HasState || !NetObjectRegistry.TryGetSyncInfo(this, out var si)) return;
+        bool global = !target.HasValue;
+        // Most special-effect crystals are static for long periods. Sending the
+        // full JSON state every 2 s to every client was O(crystals * players)
+        // and scaled badly in the crystal layer. A targeted request must always
+        // be answered; a periodic broadcast may skip when nothing changed.
+        ulong hash = 0;
+        if (global) {
+            hash = StateHash();
+            if (sentAppearance && hash == sentStateHash) return;
+        }
+        Snapshot snapshot = Capture(!global);
+        if (global) {
+            revision++;
+            snapshot.revision = revision;
+        }
         var w = Net.CreateWriter(NetmsgId.CLIENT_CrystalState);
-        w.Put(si.syncId); w.Put(si.Version); w.Put(JsonConvert.SerializeObject(Capture()));
+        w.Put(si.syncId); w.Put(si.Version); w.Put(JsonConvert.SerializeObject(snapshot));
         if (target.HasValue) Net.Server_SendToClients(DeliveryMethod.ReliableOrdered, w, target.Value);
         else {
             Net.Server_SendToClients(DeliveryMethod.ReliableOrdered, w, ServerMain.AllClientIdsExceptHost);
             sentAppearance = true; sentColor = sprite.color; sentIntensity = light.intensity;
+            sentStateHash = hash;
         }
     }
 

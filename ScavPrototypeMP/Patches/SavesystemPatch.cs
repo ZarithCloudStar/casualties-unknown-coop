@@ -16,11 +16,12 @@ namespace Together;
 
 [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.HasSave))]
 public static class SaveSystem_HasSave_MultiplayerPatch {
-    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) => SavesystemPatch.TranspilerToReplaceTheApplicationPath(instructions);
+
 
 
     internal static bool force = false;
     private static bool Prefix(ref bool __result) {
+        if (!Net.IsRunning && !DedicatedServer.Active) return true;
         if (force) {
             __result = true;
             force = false;
@@ -30,22 +31,19 @@ public static class SaveSystem_HasSave_MultiplayerPatch {
             __result = false; // Dedicated operator chooses the save slot explicitly.
             return false;
         }
-#if FULLGAME
-        // Keep the single-player continue entry scoped to the SP slot store;
-        // MP slots must never light it up outside a room.
-        if (!Net.IsRunning) {
-            __result = SpSaveSlots.HasSave;
-            return false;
-        }
-#endif
+
         // vanilla path is the save.sv the menu reads, so only that file counts.
         string path = SavesystemPatch.GetTheOnePersistentDataPathWithSaveFile();
         SavesystemPatch.savedatapathreplacement = path;
+        #if FULLGAME
+        __result = SavesystemPatch.HasMultiplayerSaveFile();
+#else
         if (path == SavesystemPatch.vanillasavefolder) {
             __result = SavesystemPatch.HasVanillaSaveFile();
         } else {
             __result = SavesystemPatch.HasAnySaveFile();
         }
+#endif
         return false;
     }
 }
@@ -62,10 +60,19 @@ public static class SaveSystem_HasSave_MultiplayerPatch {
 [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.SaveGame))]
 public static class SaveSystem_SaveGame_MultiplayerPatch {
     public static WorldGeneration world => WorldGeneration.world;
-    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) => SavesystemPatch.TranspilerToReplaceTheApplicationPath(instructions);
-
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) {
+        foreach (var instruction in instructions) {
+            if (instruction.Calls(AccessTools.Method(typeof(File), nameof(File.WriteAllBytes), new[] { typeof(string), typeof(byte[]) })))
+                instruction.operand = AccessTools.Method(typeof(SaveSystem_SaveGame_MultiplayerPatch), nameof(WriteBody));
+            yield return instruction;
+        }
+    }
+    static void WriteBody(string official, byte[] bytes) {
+        File.WriteAllBytes(Net.IsRunning ? Path.Combine(SavesystemPatch.savedatapathreplacement, "save.sv") : official, bytes);
+    }
     static bool force = false;
     static bool wrote;
+    internal static bool NativeWriter => wrote;
     // Host transfer snapshots the live _session, not the active slot. The slot
     // save path (SaveSlots.SaveVanilla) commits a slot generation instead of
     // refreshing _session/STEAM_*/save.sv, so the fresh-save check fails.
@@ -89,12 +96,14 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
 
     static bool Prefix() {
         wrote = false;
+        if (!Net.IsRunning && !DedicatedServer.Active) return true;
 #if FULLGAME
         if (DedicatedServer.Active && !force) {
             if (Net.IsDedicatedServer && !SavesystemPatch.PreserveSave)
                 DedicatedServer.SaveCheckpoint();
             return false;
         }
+        if (!force && Net.IsRunning && Net.IsClient) return false;
         if (!force && !CapturingCheckpoint && SaveSlots.Enabled && Net.IsRunning && Net.IsServer && !SavesystemPatch.PreserveSave) {
             try { SaveSlots.SaveVanilla(); } finally { wrote = false; }
             return false;
@@ -103,15 +112,7 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
         // a practice world must not overwrite the real mp_save. saveandquit still returns to the menu.
         if (SavesystemPatch.PreserveSave && !force)
             return false;
-#if FULLGAME
-        if (!Net.IsRunning) {
-            // Single-player: vanilla SaveGame writes the root save, or the SP
-            // staging directory selected by SpSaveSlots.Commit.
-            if (!SpSaveSlots.Committing)
-                SavesystemPatch.savedatapathreplacement = SavesystemPatch.vanillasavefolder;
-            return true;
-        }
-#endif
+
         if (!force) {
             SavesystemPatch.savedatapathreplacement = SavesystemPatch.mpsavefolder;
             var OG_LOCAL_BODY = Util.GetLocalBody();
@@ -189,8 +190,7 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
                         dict["GAMEVERSION"] = Application.version;
                         dict["SAVEID"] = WoundView.view.cInfo[2];
                         dict["LEVEL"] = midlevel;
-                        // Deliberately do not persist Multiplayer.rules. The
-                        // current lobby rules are authoritative on every load.
+                        dict["RULES"] = Multiplayer.rules;
                 dict[AchievementBreakSync.SaveHeaderKey] = SteamManager.disableAchievements;
 #if FULLGAME
                         SavedLayerModifier.WriteMultiplayer(dict, midlevel);
@@ -277,7 +277,7 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
 public static class SaveSystem_LoadGame_MultiplayerPatch {
     public static WorldGeneration world => WorldGeneration.world;
     static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) {
-        var code = SavesystemPatch.StripSaveDelete(SavesystemPatch.TranspilerToReplaceTheApplicationPath(instructions)).ToList();
+        var code = SavesystemPatch.RouteSaveDelete(instructions).ToList();
         var deserialize = AccessTools.Method(typeof(JToken), nameof(JToken.ToObject), Type.EmptyTypes, new[] { typeof(List<(string, string)>) });
         var decode = AccessTools.Method(typeof(SaveSystem), nameof(SaveSystem.TupleListToDic));
         for (int i = 1; i < code.Count; i++) {
@@ -300,7 +300,6 @@ public static class SaveSystem_LoadGame_MultiplayerPatch {
 
 
     static bool force = false;
-    internal static bool deleteVanillaAfter;
 
     // late join applies one folder. the multiplayer postfix must not run its lobby walk.
     internal static void ForceLoad() {
@@ -313,7 +312,7 @@ public static class SaveSystem_LoadGame_MultiplayerPatch {
     }
 
     static bool Prefix(ref bool __state) {
-        deleteVanillaAfter = false;
+        if (!Net.IsRunning) return true;
         // map debug and the tutorial leave the files on disk and start from an empty body.
         if (SavesystemPatch.PreserveSave && !force) {
             __state = false;
@@ -343,25 +342,18 @@ public static class SaveSystem_LoadGame_MultiplayerPatch {
 
         
 
+        // World pass only queues DeferredPlayerSaveRestore in Postfix.
+        // Applying the host inventory here would duplicate gear on the player pass.
         if (!force) {
-            if (Net.IsRunning) {
-                SaveSystem.loadedRun = false;
-                return true;
-            }
+            SaveSystem.runToLoad = "";
+            return false;
         }
-
-#if FULLGAME
-        // SP slots keep the legacy root save after a slot load; the slot copy is
-        // the source of truth and the root may be the migration source.
-        deleteVanillaAfter = !Net.IsRunning && !SpSaveSlots.Enabled;
-#else
-        deleteVanillaAfter = !Net.IsRunning;
-#endif
-        log.l($"LOADING SAVE FROM DIRECTORY: {SavesystemPatch.savedatapathreplacement}");
-
+        // Only the working player copy is exposed to the native decoder.
+        SaveSystem.runToLoad = Path.Combine(SavesystemPatch.savedatapathreplacement, "save.sv");
         return true;
     }
     static void Postfix(ref bool __state, bool __runOriginal) {
+        if (!Net.IsRunning) return;
         // The loader writes liquid fields directly, after the item's Awake has run.
         if (__runOriginal && __state && PlayerCamera.main != null && PlayerCamera.main.body != null) {
             foreach (var item in PlayerCamera.main.body.GetComponentsInChildren<Item>(true)) {
@@ -374,31 +366,8 @@ public static class SaveSystem_LoadGame_MultiplayerPatch {
         // the per-player load. the lobby walk calls back in with force set, and this is the pass that applied the body.
         if (force)
             PlayerCheckpoint.ReadCrafted(SavesystemPatch.savedatapathreplacement);
-#if FULLGAME
-        if (!Net.IsRunning && __runOriginal && __state && world != null) {
-            try {
-                var save = SaveSlots.ReadRoot(SavesystemPatch.savedatapathreplacement);
-                SavedLayerModifier.Queue(world, save);
-            } catch (Exception ex) {
-                log.warn("LAYER-MODIFIER: unable to read single-player save metadata: " + ex.Message);
-            }
-        }
-#endif
-        if (deleteVanillaAfter) {
-            deleteVanillaAfter = false;
-            try {
-                var vanilla = SavesystemPatch.vanillasavefolder + "\\save.sv";
-                if (File.Exists(vanilla))
-                    File.Delete(vanilla);
-            } catch (Exception e) {
-                log.error($"LoadGame_MultiplayerPatch: solo delete\n{e.ToString()}");
-            }
-        }
         if (!force ) {
             SaveSystem.loadedRun = __state;
-            // Single-player load is fully handled by the vanilla root save /
-            // SP slot working copy. Never walk the multiplayer lobby here.
-            if (!Net.IsRunning) return;
 
             SavesystemPatch.savedatapathreplacement = SavesystemPatch.mpsavefolder;
             var OG_LOCAL_BODY = DedicatedServer.Active ? PlayerCamera.main?.body : Util.GetLocalBody();
@@ -621,31 +590,32 @@ public static class SaveSystem_LoadGame_MultiplayerPatch {
 }
 
 
-[HarmonyPatch(typeof(PreRunScript), nameof(PreRunScript.Start))]
-public static class PreRunScript_Start_MultiplayerPatch {
-    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) => SavesystemPatch.TranspilerToReplaceTheApplicationPath(instructions);
-
-    static void Prefix() {
-#if FULLGAME
-        // The menu scene is the end of any loaded-run session; release the SP
-        // load latch so the Continue preview uses the published slots.
-        if (!Net.IsRunning && !DedicatedServer.Active) SpSaveSlots.OnMenuStart();
-#endif
-        // GetTheOne... is mode-aware: SP slots/preview outside a room, MP slots
-        // inside one, vanilla root when the corresponding store is empty.
-        SavesystemPatch.savedatapathreplacement = SavesystemPatch.GetTheOnePersistentDataPathWithSaveFile();
+// CUCoreLib 1.2 still assumes a single root save.sv. Never let its provider
+// edit that unrelated file, or run twice on the outer multiplayer save call.
+[HarmonyPatch]
+internal static class LegacyProviderPath {
+    static System.Reflection.MethodBase TargetMethod() =>
+        AccessTools.Method("CUCoreLib.Saving.SaveCoordinator:TryGetSavePath");
+    static bool Prepare() => TargetMethod() != null;
+    static void Postfix(ref bool __result) {
+        if (!Net.IsRunning) __result = false;
     }
 }
 
-
-
+[HarmonyPatch]
+internal static class LegacyProviderWrite {
+    static System.Reflection.MethodBase TargetMethod() =>
+        AccessTools.Method("CUCoreLib.Saving.SaveCoordinator:EmbedIntoSaveFile");
+    static bool Prepare() => TargetMethod() != null;
+    static bool Prefix() => Net.IsRunning && SaveSystem_SaveGame_MultiplayerPatch.NativeWriter;
+}
 
 public static class SavesystemPatch {
     public static string savedatapathreplacement = "";
     // set for map debug and the tutorial. those sessions neither read nor write mp_save.
     internal static bool PreserveSave;
     internal static bool DebugWorldUsesSave;
-    const string _mpsavefolder_name = "mp_save";
+    const string _mpsavefolder_name = ".coop4";
     public static string MultiplayerSaveRoot {
         get {
             if (DedicatedServer.Active) return Path.Combine(DedicatedServer.Root, _mpsavefolder_name);
@@ -669,10 +639,6 @@ public static class SavesystemPatch {
     public static string vanillasavefolder => DedicatedServer.Active ? MultiplayerSaveRoot : Application.persistentDataPath;
     public const string mpsaveheaderfile = "mp_rules.json";
 
-    public static string ReplacementFor_Application_persistentDataPath() {
-        return savedatapathreplacement;
-    }
-
     public static bool HasAnySaveFile() {
         return HasVanillaSaveFile() || HasMultiplayerSaveFile();
     }
@@ -680,11 +646,11 @@ public static class SavesystemPatch {
         return HasVanillaSaveFile() && !HasMultiplayerSaveFile();
     }
     public static bool HasVanillaSaveFile() {
-        return File.Exists(vanillasavefolder + "\\save.sv");
+        return Directory.Exists(vanillasavefolder) && Directory.EnumerateFiles(vanillasavefolder, "*.sv").Any();
     }
     public static bool HasMultiplayerSaveFile() {
 #if FULLGAME
-        if (SaveSlots.Enabled) return SaveSlots.HasSave;
+        if (SaveSlots.Enabled) return (Net.IsRunning || DedicatedServer.Active) && SaveSlots.HasSave;
 #endif
         if (File.Exists(mpsavefolder + "\\save.sv"))
             return true;
@@ -702,38 +668,10 @@ public static class SavesystemPatch {
         if (Util.IsInMainMenu() && !DedicatedServer.Active) RefreshMainMenuSavePreview();
     }
 
-    // The vanilla PreRunScript.Start body is transpiled to read this directory.
-    // The SP save flow can return to the menu before its slot is published, so
-    // refresh the preview after the commit as well.
     internal static void RefreshMainMenuSavePreview() {
-        var prs = PreRunScript.instance;
-        if (prs == null || prs.loadButton == null) return;
-        SavesystemPatch.savedatapathreplacement = GetTheOnePersistentDataPathWithSaveFile();
-        bool has = SaveSystem.HasSave();
-        prs.loadButton.interactable = has;
-        if (!has) {
-            if (prs.loadButtonImage != null) prs.loadButtonImage.enabled = false;
-            if (prs.saveTimeText != null) prs.saveTimeText.text = Locale.GetOther("savecontinuemenu");
-            return;
-        }
-        try {
-            JObject jObject = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(
-                Path.Combine(SavesystemPatch.savedatapathreplacement, "save.sv"))));
-            if (prs.loadButtonImage != null) {
-                prs.loadButtonImage.sprite = Resources.Load<Sprite>("BiomeIcon/" + ((int)jObject["biome"] + 1));
-                prs.loadButtonImage.enabled = true;
-            }
-            TimeSpan timeSpan = TimeSpan.FromSeconds((float)jObject["runTime"]);
-            if (prs.saveTimeText != null)
-                prs.saveTimeText.text = Locale.GetOther("savecontinuemenu") + " (" + timeSpan.ToString("hh\\:mm\\:ss") + ")";
-            int chr = (int)jObject["character"];
-            if (chr >= 0 && chr <= 2)
-                Traverse.Create(prs).Field("savedCharacter").SetValue(chr);
-        } catch (Exception ex) {
-            if (prs.loadButtonImage != null) prs.loadButtonImage.enabled = false;
-            if (prs.saveTimeText != null) prs.saveTimeText.text = "<color=\"red\">Save is corrupted!";
-            log.error("SAVE: main menu preview refresh failed: " + ex);
-        }
+        var menu = PreRunScript.instance;
+        if (menu != null && menu.loadButton != null)
+            menu.loadButton.interactable = !Net.IsRunning || HasMultiplayerSaveFile();
     }
 
     internal static string GetTheOnePersistentDataPathWithSaveFile() {
@@ -743,21 +681,13 @@ public static class SavesystemPatch {
         if (Net.IsRunning) {
             if (SaveSlots.Enabled && HasMultiplayerSaveFile())
                 return Util.IsInWorld() || SaveSlots.LoadPrepared ? mpsavefolder : SaveSlots.PreviewDirectory;
-            return Application.persistentDataPath;
+            return mpsavefolder;
         }
-        if (SpSaveSlots.Enabled) {
-            // During a save-and-exit the menu scene is loaded before the slot
-            // is published; point the preview at the staging snapshot so it
-            // reflects the save that is being committed.
-            if (SpSaveSlots.Committing) return SpSaveSlots.DirectoryPath;
-            if (SpSaveSlots.LoadPrepared) return SpSaveSlots.DirectoryPath;
-            if (SpSaveSlots.HasSave) return SpSaveSlots.PreviewDirectory;
-            return Application.persistentDataPath;
-        }
+        return Application.persistentDataPath;
 #else
         if (Net.IsRunning && HasMultiplayerSaveFile()) return mpsavefolder;
-#endif
         return Application.persistentDataPath;
+#endif
     }
     internal static string GetPersistentDataPathToSave() {
         if (DedicatedServer.Active) return mpsavefolder;
@@ -765,10 +695,7 @@ public static class SavesystemPatch {
         if (Net.IsRunning) {
             return mpsavefolder;
         }
-#if FULLGAME
-        if (SpSaveSlots.Enabled && (SpSaveSlots.Committing || SpSaveSlots.LoadPrepared))
-            return SpSaveSlots.DirectoryPath;
-#endif
+
         return Application.persistentDataPath;
     }
     internal static void DeleteMPSave() {
@@ -785,37 +712,19 @@ public static class SavesystemPatch {
     }
 
 
-    internal static IEnumerable<CodeInstruction> TranspilerToReplaceTheApplicationPath(IEnumerable<CodeInstruction> instructions) {
-
-        var codes = new List<CodeInstruction>(instructions);
-
-        for (int i = 0; i < instructions.Count(); i++) {
-            var code = codes[i];
-            if (code.ToString().Contains("get_persistentDataPath")) {
-#if !RELEASE && false
-                log.warn("SAVESYSTEM TRANSPILER: replcaed Application.persistentDataPath " + i.ToString());
-#endif
-                //code.opcode = ;
-                //code.operand = AccessTools.Field(typeof(SavesystemPatch), nameof(SavesystemPatch.savedatapathreplacement));
-
-                code.operand = AccessTools.Method(typeof(SavesystemPatch), nameof(SavesystemPatch.ReplacementFor_Application_persistentDataPath));
-            }
-        }
-
-        return instructions;
-    }
-
-    internal static IEnumerable<CodeInstruction> StripSaveDelete(IEnumerable<CodeInstruction> instructions) {
+    internal static IEnumerable<CodeInstruction> RouteSaveDelete(IEnumerable<CodeInstruction> instructions) {
         var delete = AccessTools.Method(typeof(File), nameof(File.Delete), new Type[] { typeof(string) });
         var codes = new List<CodeInstruction>(instructions);
         for (int i = 0; i < codes.Count; i++) {
             if (delete != null && codes[i].Calls(delete))
-                codes[i] = new CodeInstruction(OpCodes.Pop);
+                codes[i].operand = AccessTools.Method(typeof(SavesystemPatch), nameof(DeleteSolo));
         }
         return codes;
     }
 
 
+
+    static void DeleteSolo(string file) { if (!Net.IsRunning) File.Delete(file); }
 
     #region SERIALIZERS
 

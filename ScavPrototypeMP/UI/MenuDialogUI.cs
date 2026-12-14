@@ -11,10 +11,14 @@ internal static class MenuDialogUI {
     internal static readonly Color Muted = new(.68f, .71f, .75f);
     internal static float FitScale(float width, float height) => Mathf.Max(.25f,
         Mathf.Min(Mathf.Max(.5f, UIBullshit.uiScale), (Screen.width - 24) / width, (Screen.height - 24) / height));
-    internal static Rect Panel(float width, float height, out float scale) {
+    internal static Rect PanelBounds(float width, float height, out float scale) {
         scale = FitScale(width, height);
         var rect = new Rect(0, 0, width * scale, height * scale);
         rect.center = new Vector2(Screen.width * .5f, Screen.height * .5f);
+        return rect;
+    }
+    internal static Rect Panel(float width, float height, out float scale) {
+        var rect = PanelBounds(width, height, out scale);
         Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0, 0, 0, .38f));
         Box(rect, new Color(.025f, .03f, .045f, .96f), new Color(.65f, .67f, .7f));
         UIBullshit.CheckCursorOverlap(new Rect(0, 0, Screen.width, Screen.height));

@@ -14,7 +14,8 @@ internal static class LiquidAffect102 {
         !JoinSpawnProtection.BlocksDamage(___limb != null ? ___limb.body : ___body);
 
     static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) {
-        var codes = new List<CodeInstruction>(instructions);
+        var original = new List<CodeInstruction>(instructions);
+        var codes = original.ConvertAll(code => new CodeInstruction(code));
         var body = AccessTools.Field(typeof(LiquidAffect), "body");
         var cardiac = AccessTools.PropertyGetter(typeof(Body), nameof(Body.inCardiacArrest));
         int matches = 0;
@@ -24,7 +25,7 @@ internal static class LiquidAffect102 {
             codes.Insert(++i, new CodeInstruction(OpCodes.Ldfld, AccessTools.Field(typeof(Limb), nameof(Limb.body))));
             matches++;
         }
-        if (matches != 1) throw new InvalidOperationException("LiquidAffect 1.0.2 lava owner pattern mismatch: " + matches);
+        if (matches != 1) return original;
         return codes;
     }
 }

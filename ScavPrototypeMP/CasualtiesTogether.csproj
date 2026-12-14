@@ -506,7 +506,7 @@
 			<BuildOutputFiles Include="$(TargetDir)$(TargetFileName)" />
 		</ItemGroup>
 
-		<Copy SourceFiles="@(BuildOutputFiles)" DestinationFolder="$(ModPluginOutputDir)" SkipUnchangedFiles="true" />
+        <Copy SourceFiles="@(BuildOutputFiles)" DestinationFolder="$(ModPluginOutputDir)" SkipUnchangedFiles="true" />
 
 		<ItemGroup>
 			<LibraryFiles Include="$(LibsDir)\*" Exclude="@(FullgameGameSteamLibrary)" />
@@ -546,4 +546,6 @@
 <EmbeddedResource Include="assets\textures\inventory.png" />
 <EmbeddedResource Include="assets\textures\lockpick.png" />
 </ItemGroup>
+  <ItemGroup Condition="'$(GameType)' == 'Fullgame'">
+  </ItemGroup>
 </Project>

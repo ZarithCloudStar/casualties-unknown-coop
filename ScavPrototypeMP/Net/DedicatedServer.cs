@@ -62,7 +62,7 @@ internal static class DedicatedServer {
             if (args.Contains("--mp-new") && args.Contains("--mp-load"))
                 throw new ArgumentException("Choose one of --mp-new and --mp-load.");
             requestedRun = args.Contains("--mp-new") ? "new" : args.Contains("--mp-load") ? "load" : null;
-            var save = Path.Combine(Root, "mp_save");
+            var save = Path.Combine(Root, ".coop4");
             if (Directory.Exists(save)) {
                 RequireRegularDirectory(save);
                 var pending = new System.Collections.Generic.Stack<string>();
@@ -206,7 +206,7 @@ internal static class DedicatedServer {
             try {
                 if (mode == "load") {
                     SaveSlots.PrepareDedicatedLoad(SaveSlot);
-                    PreRunScript.instance.LoadRun();
+                    PreRunScript.instance.LoadRun("", 0);
                 } else {
                     if (SaveSlots.Store.Read(SaveSlot) != null)
                         throw new IOException("The selected dedicated slot already holds a save. Use load or select an empty slot.");

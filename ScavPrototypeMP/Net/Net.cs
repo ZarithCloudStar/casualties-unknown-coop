@@ -980,14 +980,16 @@ public static class Net {
         Transport.Server_SendToClients(delivery, writer.AsReadOnlySpan(), aaaa);
     }
 
-    public static void Client_Send(in DeliveryMethod delivery, in ReadOnlySpan<byte> data) { // TODO THIS IS TEMPORARY TO TEST, FOR OPTIMIZATION I'LL HAVE TO MAKE SPAN A DEFAULT!!
+    public static void Client_Send(in DeliveryMethod delivery, in ReadOnlySpan<byte> data) =>
+        TryClientSend(delivery, data);
+    internal static bool TryClientSend(in DeliveryMethod delivery, in ReadOnlySpan<byte> data) {
 #if FULLGAME
         if (Util.GameIsFull() && (LoadReconnect.Detached || LoadReconnect.HoldClientSimulation ||
-            ClientStartupMessages.TryDefer(delivery, data))) return;
+            ClientStartupMessages.TryDefer(delivery, data))) return false;
 #endif
         // Singleplayer has no client transport/peer. Several mod hooks still run
         // while warming up and used to dereference a missing CLIENT_PEER here.
-        if (!IsRunning || Transport == null || !IsConnected) return;
+        if (!IsRunning || Transport == null || !IsConnected) return false;
 #if !RELEASE
         Con.ConFailIfNotConnected();
         {
@@ -1001,9 +1003,10 @@ public static class Net {
 #endif
         if (Net.IsServer) { // loopback to myself (the server)
             Net.InvokeServerMessage(Net.SERVER_CLIENTID, new NetDataReader(data.ToArray()));
-            return;
+            return true;
         }
         Transport.Client_Send(delivery, data);
+        return true;
     }
     public static void Client_Send(in DeliveryMethod delivery, in NetDataWriter writer) {
         Client_Send(delivery, writer.AsReadOnlySpan());

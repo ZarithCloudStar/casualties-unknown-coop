@@ -2,6 +2,9 @@ param(
     $Sample558='build/ui-fix-regression/three-new-final/build/evidence/codex-three-new/drop/save',
     $Sample556='F:/cu-port/review/inv-test-old-save/slots/slot1/99fa26f763b64037b82a66eef0f073bb'
 )
+if (!$PSBoundParameters.ContainsKey('Sample558') -and !(Test-Path "$PSScriptRoot/../$Sample558/save.sv")) {
+    $Sample558 = "$PSScriptRoot/../../../evidence/closeout-drop6/drop/save"
+}
 $Name='OfficialSaveTests'
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent

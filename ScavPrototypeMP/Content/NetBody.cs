@@ -144,8 +144,7 @@ attackerBuildingId = evil.id;
 
 
 public class NetBody : MonoBehaviour {
-internal bool handSwitched;
-internal ushort handSwitchTick;
+internal PoseWindow poseWindow;
 public static implicit operator Body(NetBody nb) => nb.body;
 
 #region STATIC_NETBODY_GETTERS
@@ -306,6 +305,8 @@ public static IReadOnlyDictionary<knetid, NetBody> NetIdToNetBody => _PRIV_NetId
 private static readonly Dictionary<knetid, NetBody> _PRIV_NetIdToNetBody = new();
 void OnEnable() => all_instances.Add(this);
 void OnDisable() {
+cprPress = 0;
+ReleaseCpr();
 EndPiggybackLinks();
 all_instances.Remove(this);
 }
@@ -475,7 +476,6 @@ if (Util.GameIsFull()) LogCharacter(plr.playerName, CharacterSelection.Local, Se
 protected void Start() {
 
 _lastHealthPacketReceiveTick = (ushort)(Net.ServerTick - 1);
-_lastSyncPacketReceiveTick = (ushort)(Net.ServerTick - 1);
 
 
 if (plr == null) {
@@ -715,6 +715,7 @@ if (carryFollow != null) {
 HandlePiggybackUpdate();
 }
 
+if (!SharedMain.LocalWorldIsGenerated || !body.alive) { cprPress = 0; ReleaseCpr(); }
 if (!last_alive && !body.alive) { // because body is not losing its temperature when dead for some reason
 body.temperature = Mathf.Lerp(36.6f, WorldGeneration.world.ambientTemperature, Mathf.Clamp01((float)((Time.timeAsDouble - timeOfDeath) / 30.0)));
 body.reversedControls = false;
@@ -744,7 +745,8 @@ if (NearBodiesDistanceIs5) {
 }
 
 NetBody cprPacient = null;
-var doCPR = IsPlayer && CPRHandler.PlayerIsPerformingCPR(plr, out cprPacient);
+var doCPR = IsPlayer && plr.BasePlayer != null && body.alive &&
+    CPRHandler.PlayerIsPerformingCPR(plr, out cprPacient) && cprPacient?.body != null;
 
 if (doCPR) {
 if (plr != null) {
@@ -759,19 +761,49 @@ if (cprPacient.body.IsRagdolling() || cprPacient.body.crouching) {
 body.crouching = true;
 }
 
+    ShowCpr(cprPacient);
 } else {
-if (lastCpr) {
-cprPress = 0;
-body.armsAnimator.StopPlayback();
-body.armsAnimator.Play("Grounded");
+    cprPress = 0;
+    ReleaseCpr();
 }
-}
-lastCpr = doCPR;
 
 }
 }
 internal float cprPress = 0;
-bool lastCpr = false;
+static readonly int Squats = Animator.StringToHash("Base Layer.ArmsSquats");
+static readonly int Rest = Animator.StringToHash("Base Layer.Grounded");
+bool ownsCpr, ownsCprLook;
+Vector2 cprLook;
+void ReleaseCpr() {
+    if (!ownsCpr) return;
+    ownsCpr = false;
+    if (body == null) return;
+    if (ownsCprLook && body.overrideLookTime <= 0.05f && (Vector2)body.overrideLookPos == cprLook)
+        body.overrideLookTime = 0f;
+    ownsCprLook = false;
+    var a = body.armsAnimator;
+    if (a != null && a.isActiveAndEnabled && !a.IsInTransition(0) &&
+        a.GetCurrentAnimatorStateInfo(0).fullPathHash == Squats && a.HasState(0, Rest))
+        a.Play(Rest, 0, 0f);
+}
+void ShowCpr(NetBody patient) {
+    var a = body.armsAnimator;
+    if (plr.MinigameType != typeof(CPRMinigame) || !body.standing || !body.conscious ||
+        piggybacking_on != null || carrying_person != null || plr.is_pointingfingerat ||
+        body.HoldingItem(0) || body.HoldingItem(1) || HugSession.InPose(body) ||
+        a == null || !a.isActiveAndEnabled || a.GetBool("gun") || !a.HasState(0, Squats)) {
+        ReleaseCpr();
+        return;
+    }
+    ownsCprLook = body.overrideLookTime <= 0.05f;
+    if (ownsCprLook) {
+        cprLook = patient.GetPosition() + Vector2.down * (10f * cprPress);
+        body.overrideLookPos = cprLook;
+        body.overrideLookTime = 0.05f;
+    }
+    a.Play(Squats, 0, (1f - cprPress) * 0.4f);
+    ownsCpr = true;
+}
 
 
 public void HearinglossDistortMessage(NetBody yapper, ref string message, ref string chattag) {
@@ -1008,7 +1040,6 @@ public bool _SERVER_healthsync_skip_frame = false;
 // same tick as the last snapshot still applies. trap confirms use this.
 internal bool healthConfirm;
 public ushort _lastHealthPacketReceiveTick = 0;
-public ushort _lastSyncPacketReceiveTick = 0;
 public void SetNetIgnoreTime(float additionaltime = 0f) {
 if (Net.IsClient) {
 var t = ClientMain.RTT_IN_SECONDS_with_margin;
@@ -1021,12 +1052,7 @@ if (this.IsPlayer) {
 additionaltime += (float)plr.rtt_in_seconds_with_margin;
 }
 }
-var newTick = (ushort)(Net.ServerTick + ((additionaltime) * Net.ServerEntitySendRate));
-var seqDiff = LiteEntitySystem.Utils.SequenceDiff(newTick, _lastSyncPacketReceiveTick);
-if (seqDiff <= 0) {
-} else {
-_lastSyncPacketReceiveTick = newTick;
-}
+poseWindow.IgnoreUntil(Time.realtimeSinceStartupAsDouble + Math.Max(0f, additionaltime));
 }
 public void SetNetHealthSyncIgnoreTime(float additionaltime = 0f) {
 // host snapshot is the injury. a future tick here made fresh packets look old.
@@ -1667,12 +1693,10 @@ body.rb.gravityScale = 0f;
 if (!IsBodyLocal()) {
 //decay the input
 
-if (Net.IsServer) {
-var time_since_last_packet = (float)(Net.ServerTick - _lastSyncPacketReceiveTick) / (float)Net.ServerEntitySendRate;
-
-if (time_since_last_packet > 0.055f) { // timing out, stop em
-body.moveDir = Vector2.zero;
-}
+if (Net.IsServer && IsPlayer && !plr.Server_HasForcedServerOwnershipOfBody() &&
+    poseWindow.TryExpire(Time.realtimeSinceStartupAsDouble)) {
+    body.moveDir = Vector2.zero;
+    moveDir = (SByteScalarVec2)Vector2.zero;
 }
 } else {
 moveDir = (SByteScalarVec2)body.moveDir;
@@ -1825,6 +1849,7 @@ public NetBody carrying_person = null;
 // stale client sync still has the ground position until the pickup packet lands
 public float piggybackStartedUnscaled;
 bool carryPoseAligned;
+Vector2 lastCarryAnchor;
 PiggybackFollow carryFollow;
 
 [CTPostInit]
@@ -2000,14 +2025,14 @@ return;
 }
 
 body.idleTime = 0f;
-if (Net.IsServer)
-carryFollow.ObserveRider();
-body.Ragdoll();
-if (refreshContacts)
-carryFollow.UpdateContacts();
+if (refreshContacts) {
+    if (Net.IsServer) carryFollow.ObserveRider();
+    body.Ragdoll();
+    carryFollow.UpdateContacts();
+}
 
 Body targetbody = carrier.body;
-body.ForceSwitchDir(targetbody.isRight);
+if (refreshContacts) body.ForceSwitchDir(targetbody.isRight);
 Rigidbody2D torsorb = PiggybackFollow.Chest(body);
 Rigidbody2D targettorsorb = PiggybackFollow.Chest(targetbody);
 
@@ -2020,6 +2045,19 @@ target_uppertorso_pos = Vector2.LerpUnclamped(carrier.pos + standupamount, targe
 body.crouchAmount = targetbody.crouchAmount;
 
 Vector2 chestDelta = target_uppertorso_pos - torsorb.position;
+if (!refreshContacts) {
+    var shift = target_uppertorso_pos - lastCarryAnchor;
+    lastCarryAnchor = target_uppertorso_pos;
+    if (shift.sqrMagnitude > 0.000001f) {
+        // Physics may already have advanced the rider with the carrier.
+        // Only correct the remaining offset after an Update-time move.
+        foreach (var limb in body.limbs)
+            if (PiggybackFollow.IsAttached(body, limb)) limb.rb.position += chestDelta;
+        carryFollow.MoveRoot(target_uppertorso_pos, false);
+    }
+    return;
+}
+lastCarryAnchor = target_uppertorso_pos;
 if (body.alive) {
 // Shift the attached pose onto the back while keeping each limb simulated.
 Vector2 carrierVel = targetbody.rb.velocity;
@@ -2612,7 +2650,7 @@ Vector2 delta = (Vector2)a.transform.position - (Vector2)b.transform.position;
 return delta.sqrMagnitude <= max * max;
 }
 
-static bool InPose(Body body) {
+internal static bool InPose(Body body) {
 for (int i = 0; i < Poses.Count; i++) {
 Pose pose = Poses[i];
 if (pose.A == body || pose.B == body) {

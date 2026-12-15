@@ -2129,6 +2129,8 @@ reader.Get(out ClientToServer_NetBodySyncPacket pack);
 if (Util.IsWorldGenerated()) {
 if (ScavPlayer.TryGetPlayerAndNetBodyFromClientId(clientId, out var plr, out var pb)) {
 if (!plr.IsLocal) {
+if (plr.BasePlayer == null || pb.body == null || pb.syncBody == null ||
+    !pack.Matches(plr.BasePlayer.PoseSession.Value, pb.netId, pb.syncBody.Version)) return;
 plr.ServerPlayerState.is_loaded_in = true;
 #if FULLGAME
 if (JoinSpawnProtection.BlocksDamage(pb.body)) {
@@ -2141,22 +2143,8 @@ if (pb.alive && !plr.Server_HasForcedServerOwnershipOfBody()) {
 // The rider may still be sending carry poses while the throw is in flight.
 if (pack.is_piggyback && !pb.IsPiggybacking() && FriendThrow.StaleCarry(pb)) return;
 #endif
-{
-var seqDiff = LiteEntitySystem.Utils.SequenceDiff(pack.Tick, pb._lastSyncPacketReceiveTick);
-if (
-seqDiff <= 0 && ClientMain._last_reminderpack_while_generating_received
-) {
-#if !RELEASE
-if (log.verbose) log.l($"OnReceiveSyncPacket {pb}: received packet that is too old, ignoring it.");
-#endif
-return;
-}
-pb._lastSyncPacketReceiveTick = pack.Tick;
-
-if (pb.body != null) {
+if (!pb.poseWindow.Accept(pack.Session, pack.Sequence, Time.realtimeSinceStartupAsDouble)) return;
 pack.Apply(pb);
-}
-}
 
 if (pack.IncludeRagData() && !reader.EndOfData && pb.piggybacking_on == null) {
 ClientMain.ReadRagdollPacket(ref reader, pb.body, facingRight: pack.FacingRight);

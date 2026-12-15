@@ -2,6 +2,7 @@ using CasualtiesTogetherUtils;
 using HarmonyLib;
 using LiteEntitySystem;
 using LiteNetLib;
+using LiteNetLib.Utils;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -25,6 +26,7 @@ public const string hug = "casualtiestogether_hug";
 
     const string prefix = "casualtiestogether_";
     public const string pointfingerat = prefix + "pointfingerat"; // KeyCode.Mouse2
+    public const string itemlink = prefix + "itemlink";
     public const string chat = prefix + "chat"; // KeyCode.Slash 
     public const string voicechat = prefix + "voicechat"; // KeyCode.V 
     public const string woundview = prefix + "woundview"; //, KeyCode.R 
@@ -40,6 +42,7 @@ public const string hug = "casualtiestogether_hug";
 
     public static Dictionary<string, KeyCode> as_dict = new Dictionary<string, KeyCode> {
         { CoopKeybinds.pointfingerat, KeyCode.Mouse2 },
+        { CoopKeybinds.itemlink, KeyCode.LeftControl },
         { CoopKeybinds.chat, KeyCode.Slash },
         { CoopKeybinds.voicechat, KeyCode.V },
         { CoopKeybinds.woundview , KeyCode.R },
@@ -225,48 +228,29 @@ public class ClientMain : MonoBehaviour {
             if (Util.IsWorldGenerated()) {
 
                 var locbody = locplr.body;
-                if (locbody != null) {
-
-                    if (!cansendsyncnow) {
-                        // i had an idea of sometypa adaptive sync, but maybe its just a waste of time. but i did it anyway, lets see how it works 
-                        if (locbody.alive) {
-
-                            var curmovedir_is_not_zero = locbody.moveDir != Vector2.zero;
-
-                            var newlook = (Vector2Int16)(locbody.targetLookPos);
-
-                            if (curmovedir_is_not_zero || !locbody.standing) {
-                                cansendsyncnow = current_sync_delta >= 0.016f; // 60Hz while moving
-                            }
-
-                            if (!cansendsyncnow) {
-
-                                if (newlook != last_looktarget) {
-                                    cansendsyncnow = current_sync_delta >= 0.033f; // 30Hz look
-                                } else {
-                                    if (last_movedir_thing == Vector2.zero) {
-                                        if (curmovedir_is_not_zero) {
-                                            cansendsyncnow = true;
-                                        }
-                                    } else {
-                                        if (locbody.moveDir == Vector2.zero) {
-                                            cansendsyncnow = true;
-                                        }
-                                    }
-                                }
-
-                            }
-
-                            last_movedir_thing = locbody.moveDir;
-                            last_looktarget = (Vector2Int16)(locbody.targetLookPos);
-                        }
-
+                if (locbody != null && locplr.BasePlayer != null && locplr.BasePlayer.PoseSession.Value != 0) {
+                    var local = locplr.netBody;
+                    if (local == null || local.syncBody == null) return;
+                    if (locbody.alive) {
+                        var dir = locbody.conscious ? locbody.moveDir : Vector2.zero;
+                        bool active = dir != Vector2.zero || !locbody.standing ||
+                            (locbody.rb != null && locbody.rb.velocity.sqrMagnitude > 0.04f);
+                        var sync = local.syncBody;
+                        bool carried = local.piggybacking_on != null && local.piggybacking_on.syncBody != null;
+                        bool standing = locbody.standing && !carried;
+                        bool edge = !lastPose.Matches(locplr.BasePlayer.PoseSession.Value, sync.Id, sync.Version) ||
+                            lastPose.standing != standing || lastPose.is_piggyback != carried ||
+                            lastPose.climbing != (standing && locbody.currentClimbable != null) ||
+                            lastPose.crouching != locbody.crouching || lastPose.offHand != (locbody.handSlot != 0) ||
+                            (dir == Vector2.zero) != (lastDir == Vector2.zero) ||
+                            (dir != Vector2.zero && lastDir != Vector2.zero && Vector2.Dot(dir, lastDir) <= 0f);
+                        cansendsyncnow |= edge || (active && current_sync_delta >= 0.016f) ||
+                            (current_sync_delta >= 0.033f &&
+                             (Vector2Int16)ClientToServer_NetBodySyncPacket.LookTarget(locbody) != (Vector2Int16)lastPose.targetLookPos);
                     }
 
 
-                    if (cansendsyncnow) {
-                        ClientMain.Client_SendCharacterSyncPacket();
-                    }
+                    if (cansendsyncnow) SendCharacterPose(local);
                 }
             }
         }
@@ -275,11 +259,12 @@ public class ClientMain : MonoBehaviour {
 
 
     public static void Client_SendCharacterSyncPacket() {
-        if (!ScavPlayer.TryGetLocalNetBody(out var loc_nb)) {
-            Plugin.log.LogError($"BRO WTFFFFFFF IS THIS !!?!??!?!?!?!??!?!?!?!??!?!!?!?!?!??");
-            return;
-        }
+        if (ScavPlayer.TryGetLocalNetBody(out var local)) SendCharacterPose(local);
+    }
 
+    static void SendCharacterPose(NetBody loc_nb) {
+        if (loc_nb.body == null || loc_nb.syncBody == null || loc_nb.plr?.BasePlayer == null ||
+            loc_nb.plr.BasePlayer.PoseSession.Value == 0) return;
         var mydata = new ClientToServer_NetBodySyncPacket(loc_nb);
         
         var writer = Net.CreateWriter(NetmsgId.SERVER_ClientCharacterSyncUpdate);
@@ -288,7 +273,9 @@ public class ClientMain : MonoBehaviour {
             WriteRagdollPacket(ref writer, loc_nb.body);
         }
         writer.CompressWriter();
-        Net.Client_Send(DeliveryMethod.Unreliable, writer);
+        if (!Net.TryClientSend(DeliveryMethod.Unreliable, writer.AsReadOnlySpan())) return;
+        lastPose = mydata;
+        lastDir = loc_nb.body.conscious ? loc_nb.body.moveDir : Vector2.zero;
         _last_sync_time = Time.realtimeSinceStartupAsDouble;
         // WRITER END;
     }
@@ -384,8 +371,9 @@ public class ClientMain : MonoBehaviour {
 
 
     static double _last_sync_time = 0;
-    Vector2 last_movedir_thing = Vector2.zero;
-    Vector2Int16 last_looktarget = new();
+    static ClientToServer_NetBodySyncPacket lastPose;
+    static Vector2 lastDir;
+    internal static uint PoseSequence;
 
 
 

@@ -55,7 +55,7 @@ internal sealed class PiggybackFollow {
     internal static bool IsAttached(Body body, Limb limb) =>
         limb != null && limb.rb != null && !limb.dismembered && limb.body == body;
 
-    internal void MoveRoot(Vector2 position) {
+    internal void MoveRoot(Vector2 position, bool matchVelocity = true) {
         if (riderRoot.position != position) {
             Limb[] limbs = rider.limbs;
             if (limbPositions.Length < limbs.Length)
@@ -75,7 +75,7 @@ internal sealed class PiggybackFollow {
                     saved.Rigidbody.position = saved.Position;
             }
         }
-        MatchVelocity();
+        if (matchVelocity) MatchVelocity();
     }
 
     internal void MatchVelocity() {

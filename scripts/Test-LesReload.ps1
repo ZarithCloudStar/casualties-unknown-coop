@@ -7,7 +7,11 @@ $refs = [Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::ne
 foreach ($path in [AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES').Split([IO.Path]::PathSeparator)) {
     $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path))
 }
-$assets = Get-Content "$repo\build\artifacts\CasualtiesTogether\obj\project.assets.json" -Raw | ConvertFrom-Json -AsHashtable
+$assetsFile = "$repo\build\artifacts\CasualtiesTogether\obj\project.assets.json"
+if (!(Test-Path -LiteralPath $assetsFile)) {
+    $assetsFile = "$repo\..\..\artifacts\CasualtiesTogether\obj\project.assets.json"
+}
+$assets = Get-Content -LiteralPath $assetsFile -Raw | ConvertFrom-Json -AsHashtable
 $cache = @($assets.packageFolders.Keys)[0]
 # LiteEntitySystem requests the 1.3.8 assembly. The Unity distribution carries a
 # different assembly version, which .NET's stricter loader will not bind here.
@@ -17,7 +21,7 @@ $paths = @(
     "$repo\libs\dlls\LiteNetLib.dll"
     "$repo\libs\dlls\LiteEntitySystem.dll"
 )
-$harmonyDir = 'F:\cu-port\CU_102_C\BepInEx\core'
+$harmonyDir = 'D:\steam\steamapps\common\Casualties Unknown\BepInEx\core'
 $paths += Join-Path $harmonyDir '0Harmony.dll'
 foreach ($path in $paths) {
     [Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath($path) | Out-Null

@@ -994,8 +994,7 @@ return;
 if (ScavPlayer.TryGetPlayerFromClientId(clientId, out var plr) && plr.IsAlive()) {
 plr.body.handSlot = (int)handslot;
 if (plr.netBody != null) {
-plr.netBody.handSwitched = true;
-plr.netBody.handSwitchTick = Net.ServerTick;
+plr.netBody.poseWindow.ProtectHand(Time.realtimeSinceStartupAsDouble + plr.rtt_in_seconds_with_margin + 0.15);
 plr.netBody.syncBody?.WriteBodyData();
 }
 

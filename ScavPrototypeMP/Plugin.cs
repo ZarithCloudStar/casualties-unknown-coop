@@ -276,7 +276,7 @@ namespace Together {
                         string.Equals(System.IO.Path.GetFileName(path), "CuSave.Contracts.dll", StringComparison.OrdinalIgnoreCase) ||
                         (string.Equals(System.IO.Path.GetFileName(path), "CasualtiesMP.dll", StringComparison.OrdinalIgnoreCase) &&
                          !string.Equals(System.IO.Path.GetFullPath(path), System.IO.Path.GetFullPath(typeof(Plugin).Assembly.Location), StringComparison.OrdinalIgnoreCase)))) {
-                const string conflict = "Coop4 已停用。请移除旧 CuSave.dll、CuSave.Contracts.dll 和旧版/重复的 Coop4 插件，再重启。";
+                const string conflict = "Coop 已停用。请移除旧 CuSave.dll、CuSave.Contracts.dll 和旧版/重复的 Coop 插件，再重启。";
                 Logger.LogError(conflict);
                 LoadErrorNotifier.errorstr += conflict;
                 this.AddComponent<LoadErrorNotifier>();

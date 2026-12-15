@@ -3435,6 +3435,7 @@ public class BasePlayer : PawnLogic {
     public SyncVar<bool> lobbyReady;
 #endif
 
+    public SyncVar<ulong> PoseSession;
     public SyncVar<ulong> playerSteamId;
     public readonly SyncString playerName = new();
     public SyncVar<Color24> playerColor;
@@ -3600,6 +3601,7 @@ public class BasePlayer : PawnLogic {
             lesPeer.plrId = serverPlayer.Id;
         }
         var playerEntity = Net.ServerEntityManager.AddEntity<BasePlayer>(e => {
+            e.PoseSession.Value = BitConverter.ToUInt64(Guid.NewGuid().ToByteArray(), 0) | 1UL;
             e.playerSteamId.Value = steamId;
             e.playerName.Value = playerName;
             e.playerColor.Value = playerColor;

@@ -100,7 +100,9 @@ internal static class ChatItemLinks {
     internal static void CaptureItemClick(PlayerCamera camera) {
         if (insertedButton >= 0 && !Input.GetMouseButton(insertedButton))
             insertedButton = -1;
-        if (!(Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)))
+        var key = KeyBinds.GetBind(CoopKeybinds.itemlink);
+        if (key == KeyCode.None || key == KeyCode.Mouse0 || key == KeyCode.Mouse1 ||
+            !(Input.GetKey(key) || (key == KeyCode.LeftControl && Input.GetKey(KeyCode.RightControl))))
             return;
         int button = LinkButton(Input.GetMouseButtonDown(0), Input.GetMouseButtonDown(1), Chat.HasDraftFocus);
         if (button < 0 || PlayerRadial.IsOpen || PlayerRadial.BlocksAttack ||

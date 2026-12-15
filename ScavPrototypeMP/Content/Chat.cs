@@ -393,11 +393,13 @@ internal static void _GUI_DrawChat() {
         DrawShortcutHint(tabRow);
 }
 
+static string LinkHelp(string key) =>
+    Lang.Get(key).Replace("{0}", KeyBinds.GetBindName(CoopKeybinds.itemlink));
 static void DrawShortcutHint(Rect tabs) {
     if (!new Rect(tabs.x, tabs.y, tabs.width * 0.5f, tabs.height).Contains(Event.current.mousePosition))
         return;
     bodyStyle.richText = false;
-    bodyContent.text = Lang.Get("p6_chat_item_shortcut");
+    bodyContent.text = LinkHelp("p6_chat_item_shortcut");
     float pad = 6 * Mathf.Max(1, UIBullshit.uiScale);
     float width = Mathf.Min(Screen.width, tabs.width);
     float height = Mathf.Ceil(bodyStyle.CalcHeight(bodyContent, Mathf.Max(1, width - pad * 2))) + pad * 2;
@@ -734,7 +736,7 @@ LogMessage(NAMELABEL_LOCALSYSTEM, "Main commands:" +
 "\n/clear // clear chat history" +
 "\n/team [message] // team message (If teams are enabled)" +
 "\n/whisper [plr] [message] // whisper" +
-$"\n{Lang.Get("p6_chat_item_help")}" +
+"\n" + LinkHelp("p6_chat_item_help") +
 $"\n// Use console for console commands. ({KeyBinds.GetBindName("console")})"
 );
 

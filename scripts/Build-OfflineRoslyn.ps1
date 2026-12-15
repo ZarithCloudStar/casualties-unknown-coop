@@ -6,7 +6,11 @@ $repo = Split-Path $PSScriptRoot -Parent
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.dll"
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.CSharp.dll"
 $project = Join-Path $repo 'ScavPrototypeMP'
-$obj = Join-Path $repo "build\artifacts\CasualtiesTogether\obj\$Configuration"
+$meta = Join-Path $repo 'build\artifacts\CasualtiesTogether\obj'
+if (!(Test-Path "$meta\project.assets.json")) {
+    $meta = Join-Path $repo '..\..\artifacts\CasualtiesTogether\obj'
+}
+$obj = Join-Path $meta $Configuration
 $output = Join-Path $repo "build\coop4-$Configuration"
 if ($SpectatorBaseline) { $output = Join-Path $repo "build\spectator-tests\baseline-build-$Configuration" }
 New-Item -ItemType Directory -Force $output | Out-Null
@@ -21,8 +25,11 @@ public static class BuildInfo {
     public const string UPDATE_VERSION = "$($versions.UpdateReleaseVersion)";
 }
 "@ | Set-Content -LiteralPath (Join-Path $output 'BuildInfo.cs') -Encoding utf8
+$numeric = $version.Split('-')[0]
+$plugin = [IO.File]::ReadAllText("$obj\MyPluginInfo.cs") -replace '(?<=PLUGIN_VERSION = ")[^"]+', $numeric
+[IO.File]::WriteAllText("$output\MyPluginInfo.cs",$plugin)
 $assemblyInfoPath = Join-Path $obj 'CasualtiesTogether.AssemblyInfo.cs'
-$assemblyInfo = [IO.File]::ReadAllText($assemblyInfoPath)
+$assemblyInfo = [IO.File]::ReadAllText($assemblyInfoPath) -replace '(?<=VersionAttribute\(")\d+\.\d+\.\d+\.\d+(?="\))', "$numeric.0"
 $assemblyInfo = $assemblyInfo -replace '(?<=AssemblyInformationalVersionAttribute\(")[^"]+(?="\))', $version
 $assemblyInfo = $assemblyInfo -replace '(?m)^\[assembly: System\.Reflection\.AssemblyConfigurationAttribute\("[^"]*"\)\]\s*\r?\n', ''
 [IO.File]::WriteAllText((Join-Path $output 'CasualtiesTogether.AssemblyInfo.cs'), $assemblyInfo)
@@ -31,8 +38,8 @@ if ($Configuration -eq 'PlaytestFullgame') { $defines += @('TESTING','PLAYTEST',
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Preview).WithPreprocessorSymbols([string[]]$defines)
 $trees = [Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
 $sourceFiles = @(Get-ChildItem $project -Recurse -Filter '*.cs' | Where-Object { $_.FullName -notmatch '[\\/]obj[\\/]|[\\/]bin[\\/]|Optimizinator[\\/]Evidence[\\/]archived[\\/]EvidenceBag.cs$' })
-$sourceFiles += @(Get-Item "$output\BuildInfo.cs", "$obj\MyPluginInfo.cs", "$output\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
-$assets = Get-Content (Join-Path $repo 'build\artifacts\CasualtiesTogether\obj\project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
+$sourceFiles += @(Get-Item "$output\BuildInfo.cs", "$output\MyPluginInfo.cs", "$output\CasualtiesTogether.AssemblyInfo.cs", "$obj\CasualtiesTogether.IgnoresAccessChecksTo.cs")
+$assets = Get-Content (Join-Path $meta 'project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
 $cache = @($assets.packageFolders.Keys)[0]
 $paths = @{}
 foreach ($entry in $assets.targets['.NETStandard,Version=v2.1'].GetEnumerator()) {

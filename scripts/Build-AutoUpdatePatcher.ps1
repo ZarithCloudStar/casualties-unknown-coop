@@ -8,7 +8,7 @@ $sourceDirectory = Join-Path $repo 'ScavPrototypeMP-AutoUpdaterPatcher'
 $output = Join-Path $repo "build\autoupdate-patcher-$Configuration"
 if ($CuSaveOutput) { $output = Join-Path $repo "build\cusave-Coop4-patcher-$Configuration" }
 New-Item -ItemType Directory -Force $output | Out-Null
-$game = 'F:\cu-port\CU_Fullgame'
+$game = 'D:\steam\steamapps\common\Casualties Unknown'
 if (!(Test-Path -LiteralPath (Join-Path $game 'CasualtiesUnknown_Data\Managed\mscorlib.dll'))) {
     $game = 'F:\cu-port\CU_102_C'
 }

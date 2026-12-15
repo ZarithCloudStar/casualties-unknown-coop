@@ -11,8 +11,52 @@ namespace Together;
 
 
 
+// One window per body. The server validates session and entity identity before
+// advancing it. Ignored packets still consume their sequence to prevent replay.
+internal struct PoseWindow {
+    ulong session;
+    uint lastSequence;
+    double receivedAt, ignoreUntil, handUntil;
+    bool live;
+
+    public void IgnoreUntil(double until) => ignoreUntil = System.Math.Max(ignoreUntil, until);
+
+    public bool Accept(ulong currentSession, uint sequence, double now) {
+        if (currentSession == 0) return false;
+        if (session == currentSession) {
+            if (unchecked((int)(sequence - lastSequence)) <= 0) return false;
+        } else {
+            if (session != 0) handUntil = 0;
+            session = currentSession;
+            live = false;
+        }
+        lastSequence = sequence;
+        if (now < ignoreUntil) return false;
+        receivedAt = now;
+        live = true;
+        return true;
+    }
+
+    public bool TryExpire(double now) {
+        if (!live || now - receivedAt <= 0.15) return false;
+        live = false;
+        return true;
+    }
+
+    public void ProtectHand(double until) => handUntil = until;
+
+    public bool AllowHand(bool matches, double now) {
+        if (!matches && now < handUntil) return false;
+        handUntil = 0;
+        return true;
+    }
+}
+
 public partial struct ClientToServer_NetBodySyncPacket : INetSerializeByMemcpy {
-public ushort Tick;
+public ulong Session;
+public uint Sequence;
+public knetid Actor;
+public byte ActorVersion;
 
 
 public bool crouching;
@@ -22,8 +66,6 @@ public bool standing;
 public bool is_piggyback;
 public knetid piggyback;
 public bool climbing;
-// Occupies an existing alignment byte before pos in this memcpy packet.
-// A legacy packet leaves facing unspecified.
 private byte facing;
 internal bool? FacingRight => facing == 1 ? true : facing == 2 ? false : null;
 
@@ -36,6 +78,9 @@ public Vector2 moveDir { get { return compressedmoveDir; } set { compressedmoveD
 public Vector2_4byte_200 velocity;
 
 
+public bool Matches(ulong session, knetid actor, byte version) =>
+    Session != 0 && Session == session && Actor.Equals(actor) && ActorVersion == version;
+
 public void WritePiggyback(NetBody b) {
 is_piggyback = b.piggybacking_on != null && b.piggybacking_on.syncBody != null;
 if (is_piggyback) {
@@ -44,6 +89,12 @@ piggyback = b.piggybacking_on.netId;
 }
 public bool IncludeRagData() {
 return !this.standing && !this.is_piggyback;
+}
+
+internal static Vector2 LookTarget(Body body) {
+    if (body.IsBodyLocal() && Util.IsInWoundView() && !WoundView.view.body.IsBodyLocal())
+        return WoundView.view.body.transform.position;
+    return body.targetLookPos;
 }
 
 public ClientToServer_NetBodySyncPacket(NetBody pb) {
@@ -56,7 +107,7 @@ climbing = standing && body.currentClimbable != null;
 facing = body.isRight ? (byte)1 : (byte)2;
 
 pos = pb.GetPosition();
-targetLookPos = body.targetLookPos;
+targetLookPos = LookTarget(body);
 
 if (body.conscious) {
 moveDir = body.moveDir;
@@ -68,13 +119,10 @@ offHand = body.handSlot != 0;
 
 velocity = body.GetVelocity();
 
-if (body.IsBodyLocal()) {
-if (Util.IsInWoundView() && !WoundView.view.body.IsBodyLocal()) {
-targetLookPos = WoundView.view.body.transform.position;
-}
-}
-
-Tick = Net.ServerTick;
+Session = pb.plr.BasePlayer.PoseSession.Value;
+Sequence = unchecked(++ClientMain.PoseSequence);
+Actor = pb.netId;
+ActorVersion = pb.syncBody.Version;
 }
 
 
@@ -148,8 +196,9 @@ PlayerCamera.main.transform.position = body.transform.position;
 
 body.targetLookPos = this.targetLookPos;
 body.crouching = this.crouching;
-if (!nb.handSwitched || LiteEntitySystem.Utils.SequenceDiff(Tick, nb.handSwitchTick) > 0)
-body.handSlot = offHand ? 1 : 0;
+if (nb.poseWindow.AllowHand(offHand == (body.handSlot != 0), Time.realtimeSinceStartupAsDouble)) {
+    body.handSlot = offHand ? 1 : 0;
+}
 
 nb.moveDir = compressedmoveDir;
 if (body.conscious) {

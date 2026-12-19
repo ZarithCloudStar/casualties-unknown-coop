@@ -380,26 +380,29 @@ public Dictionary<string, BondInfo> all_bonding = new();
 
 
 
+// LES SyncVars are structs. Their owning entity can disappear before Unity destroys this component.
+internal bool HasMinigameState => this != null && BasePlayer != null && !BasePlayer.IsDestroyed && !BasePlayer.IsRemoved;
 public bool IsInMinigame => minigame_current_type != 255;
 public SyncInfo minigame_currentItem_syncinfo {
 get {
-if (ItemSync.TryGetItem(BasePlayer.MinigameCurrentItemId.Value, out SyncInfo si, out Item item)) {
+if (HasMinigameState && ItemSync.TryGetItem(BasePlayer.MinigameCurrentItemId.Value, out SyncInfo si, out Item item)) {
 return si;
 }
 return null;
 }
 set {
-BasePlayer.MinigameCurrentItemId.Value = value.syncId;
+if (HasMinigameState) BasePlayer.MinigameCurrentItemId.Value = value.syncId;
 }
 }
 public Item minigame_currentItem {
 get {
-if (ItemSync.TryGetItem(BasePlayer.MinigameCurrentItemId.Value, out SyncInfo si, out Item item)) {
+if (HasMinigameState && ItemSync.TryGetItem(BasePlayer.MinigameCurrentItemId.Value, out SyncInfo si, out Item item)) {
 return item;
 }
 return null;
 }
 set {
+if (!HasMinigameState) return;
 if (value == null || NetObjectRegistry.ObjectShouldNotBeSynced(value.gameObject)) {
 BasePlayer.MinigameCurrentItemId.Value = 0;
 return;
@@ -414,10 +417,10 @@ BasePlayer.MinigameCurrentItemId.Value = si.syncId;
 }
 
 public knetid DragItemId;
-public AnyObjectNetId minigame_targetobject { get { return BasePlayer.MinigameTargetObjectId.Value; } set { BasePlayer.MinigameTargetObjectId.Value = value; } }
-public ushort minigame_session { get { return BasePlayer.MinigameSessionId.Value; } set { BasePlayer.MinigameSessionId.Value = value; } }
+public AnyObjectNetId minigame_targetobject { get { return HasMinigameState ? BasePlayer.MinigameTargetObjectId.Value : default; } set { if (HasMinigameState) BasePlayer.MinigameTargetObjectId.Value = value; } }
+public ushort minigame_session { get { return HasMinigameState ? BasePlayer.MinigameSessionId.Value : default; } set { if (HasMinigameState) BasePlayer.MinigameSessionId.Value = value; } }
 public Type MinigameType => MinigameMPManager.GetMinigameTypeFromIdNullable(minigame_current_type);
-public byte minigame_current_type { get { return BasePlayer.MinigameTypeId.Value; } set { BasePlayer.MinigameTypeId.Value = value; } } // 255 = none,  other numbers are from the minigame_ids dict
+public byte minigame_current_type { get { return HasMinigameState ? BasePlayer.MinigameTypeId.Value : (byte)255; } set { if (HasMinigameState) BasePlayer.MinigameTypeId.Value = value; } } // 255 = none,  other numbers are from the minigame_ids dict
 public Vector2 minigame_handpos = Vector2.zero;
 public Vector2 minigame_mousepos = Vector2.zero;
 public byte minigame_handsprite = 2;
@@ -1091,16 +1094,27 @@ body.ResetMind();
 }
 }
 
-body.ResetHealth(unmindwipe);
 #if FULLGAME
+// Unity destroys components at frame end. Reusing a scheduled-for-destruction
+// MindwipeScript would make the challenge disappear after the first packet.
+var challenges = StartChallenges.ForRevival(wasDead);
+body.ResetHealth(unmindwipe && !challenges.Mindwiped);
+if (body.alive && challenges.Any) {
+    challenges.Apply(body);
+    startChallengesResolved = true;
+}
 // Health/body recreation must retain the player's saved choice, even after
 // vanilla worldgen reset the local unchipped presentation.
 ChipState.ApplyGameplay(this);
 if (wasDead && body.alive)
     RevivalControl.Queue(this, queueHeal ? RevivalControl.Path.Heal : RevivalControl.Path.Revive);
+if (body.alive && challenges.Any) {
+    MedicalSync.ForceHealth(netBody);
+    return;
+}
+#else
+body.ResetHealth(unmindwipe);
 #endif
-
-
 if (remind_health_now) {
 MedicalSync.Server_SendCharacterHealth(netBody);
 }

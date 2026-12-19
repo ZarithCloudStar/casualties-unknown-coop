@@ -1,6 +1,7 @@
 param(
     $Sample558='build/ui-fix-regression/three-new-final/build/evidence/codex-three-new/drop/save',
-    $Sample556='F:/cu-port/review/inv-test-old-save/slots/slot1/99fa26f763b64037b82a66eef0f073bb'
+    $Sample556='F:/cu-port/review/inv-test-old-save/slots/slot1/99fa26f763b64037b82a66eef0f073bb',
+    [string]$GamePath='D:\steam\steamapps\common\Casualties Unknown'
 )
 if (!$PSBoundParameters.ContainsKey('Sample558') -and !(Test-Path "$PSScriptRoot/../$Sample558/save.sv")) {
     $Sample558 = "$PSScriptRoot/../../../evidence/closeout-drop6/drop/save"
@@ -23,7 +24,7 @@ foreach ($f in Get-ChildItem $runtime.FullName -File -Filter '*.dll') {
     $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($f.FullName))
 }
 & {
-    $json='D:\steam\steamapps\common\Casualties Unknown\CasualtiesUnknown_Data\Managed\Newtonsoft.Json.dll'
+    $json=Join-Path $GamePath 'CasualtiesUnknown_Data\Managed\Newtonsoft.Json.dll'
     $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($json))
     Copy-Item -LiteralPath $json -Destination $out
 }
@@ -43,5 +44,5 @@ try {
 } finally { $stream.Dispose() }
 '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}' |
     Set-Content -LiteralPath (Join-Path $out "$Name.runtimeconfig.json") -Encoding utf8
-& dotnet $dll $out (Join-Path $repo 'build/coop4-ShipFullgame/CasualtiesMP.dll') $Sample558 $Sample556
+& dotnet $dll $out (Join-Path $repo 'build/coop4-ShipFullgame/CasualtiesMP.dll') $Sample558 $Sample556 $GamePath
 if ($LASTEXITCODE) { throw 'Official save tests failed.' }

@@ -77,8 +77,11 @@ internal static class SaveSlots {
         PlayerCheckpoint.ResetSaveCaches();
         foreach (var state in ServerMain.Server_LastPlayerStates.Values) state.Discard();
         ServerMain.Server_LastPlayerStates.Clear();
-        foreach (var player in ScavPlayer.ClientIdToPlayerDict.Values)
-            if (player?.ServerPlayerState != null) player.ServerPlayerState.loaded_save = false;
+        foreach (var player in ScavPlayer.ClientIdToPlayerDict.Values) {
+            if (player == null) continue;
+            player.startChallengesResolved = false;
+            if (player.ServerPlayerState != null) player.ServerPlayerState.loaded_save = false;
+        }
     }
     internal static void RequestLoad() {
         if (!Net.IsServer || !Net.IsRunning || Util.IsInWorld() || Busy || LoadPrepared || LoadReconnect.HostLoading) return;
@@ -191,10 +194,14 @@ internal static class SaveSlots {
     }
     internal static void ApplyPreparedSettings() {
         var settings = ReadRunSettings(ReadRoot(DirectoryPath));
-        var rules = JObject.Parse(File.ReadAllText(Path.Combine(DirectoryPath, SavesystemPatch.mpsaveheaderfile)));
-        if (rules["RULES"] is JObject saved) Multiplayer.rules = saved.ToObject<MultiplayerGameRules>();
+        // A host announces live lobby rules (including transferred rules) before
+        // scene load. Only the dedicated load path still takes rules from disk.
+        if (Net.IsDedicatedServer) {
+            var rules = JObject.Parse(File.ReadAllText(Path.Combine(DirectoryPath, SavesystemPatch.mpsaveheaderfile)));
+            if (rules["RULES"] is JObject saved) Multiplayer.rules = saved.ToObject<MultiplayerGameRules>();
+        }
         WorldMP.ApplyRunSettings(settings);
-        log.l($"SLOTS: applied saved run settings; restored available rules before starting slot={loading}");
+        log.l($"SLOTS: applied saved run settings before starting slot={loading} dedicated={Net.IsDedicatedServer}");
     }
 
     internal static Dictionary<string, object> ReadRunSettings(JObject root) {

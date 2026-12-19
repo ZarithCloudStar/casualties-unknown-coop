@@ -166,17 +166,23 @@ public static class CustomItemBehaviour_Update_MultiplayerPatch {
                     // and the host copy of that mode can still be a snapshot behind.
                     SyncInfo lightSi;
                     byte held;
-                    if (ItemSync.TryGetSyncInfo(item, out lightSi) && Body_UseItemInHand_MultiplayerPatch.HeldState(lightSi.syncId, out held)) {
-                        __instance.state = held;
-                        if (__instance.transform.childCount > 0) {
-                            Light2D beam = __instance.transform.GetChild(0).GetComponent<Light2D>();
-                            if (beam is not null) {
-                                beam.intensity = held switch {
-                                    1 => 1f,
-                                    2 => 0.5f,
-                                    3 => (((int)(Time.time * 18f) % 2) == 0) ? 1f : 0f,
-                                    _ => 0f,
-                                };
+                    if (ItemSync.TryGetSyncInfo(item, out lightSi) && Body_UseItemInHand_MultiplayerPatch.HeldStateInfo(lightSi.syncId, out held, out bool authoritative)) {
+                        if (!authoritative && !ItemSync.LightPowered(item)) {
+                            // Do not let a prediction window revive a light after the
+                            // original Update has already enforced zero charge.
+                            Body_UseItemInHand_MultiplayerPatch.ForgetState(lightSi.syncId);
+                        } else {
+                            __instance.state = held;
+                            if (__instance.transform.childCount > 0) {
+                                Light2D beam = __instance.transform.GetChild(0).GetComponent<Light2D>();
+                                if (beam is not null) {
+                                    beam.intensity = held switch {
+                                        1 => 1f,
+                                        2 => 0.5f,
+                                        3 => (((int)(Time.time * 18f) % 2) == 0) ? 1f : 0f,
+                                        _ => 0f,
+                                    };
+                                }
                             }
                         }
                     }
@@ -276,16 +282,22 @@ public static class Item_Update_MultiplayerPatch {
         if (__instance != null && __instance.condition < 0f)
             __instance.condition = 0f;
 
-        if (Net.IsRunning) {
-            if (__instance.TryGetComponent<SyncInfoGameObjectTracker>(out var tracker)) {
-                if ( tracker.isVisible && 
-                    //OG: Item.OnWillRenderObject   V5t2     it was moved here to work outside of hosts view
-                    __instance.canGetWet && Mathf.Abs(__instance.transform.position.x) < (float)WorldGeneration.world.halfWidth && Mathf.Abs(__instance.transform.position.y) < (float)WorldGeneration.world.halfHeight && FluidManager.main.HasLiquid(WorldGeneration.world.WorldToBlockPos(__instance.transform.position))
-                ) {
-                    __instance.wetTime = Time.time;
-                }
-            }
+        if (!Net.IsRunning || __instance == null || !__instance.canGetWet ||
+            !__instance.TryGetComponent<SyncInfoGameObjectTracker>(out var tracker) || !tracker.isVisible)
+            return;
+
+        // Tracker visibility covers nearby players, including items with disabled renderers.
+        // Keep the existing off-camera simulation for other items.
+        if (__instance.id == "torch") {
+            if (TorchWet.InWetLiquid(__instance))
+                __instance.wetTime = Time.time;
+            return;
         }
+        var position = __instance.transform.position;
+        if (Mathf.Abs(position.x) < WorldGeneration.world.halfWidth &&
+            Mathf.Abs(position.y) < WorldGeneration.world.halfHeight &&
+            FluidManager.main.HasLiquid(WorldGeneration.world.WorldToBlockPos(position)))
+            __instance.wetTime = Time.time;
     }
 
 
@@ -1753,6 +1765,24 @@ internal class ItemSync : CasualtiesTogetherSingleton {
 
     public static bool CustomItemBehaviourStateCanBeJustByte(Item item) {
         return item.id == "flashlight" || item.id == "emergencylight";
+    }
+
+    // Native flashlight useAction advances its mode even when the battery is
+    // empty; the following Update is what actually turns the beam off. Shared
+    // callers must validate the real charge before predicting or broadcasting.
+    public static bool LightPowered(Item item) {
+        if (item == null) return false;
+        if (item.id == "flashlight") return item.battery != null && item.battery.hasCharge;
+        if (item.id == "emergencylight") return item.condition > 0f;
+        return false;
+    }
+
+    public static bool TryGetLightState(Item item, out byte state) {
+        state = 0;
+        if (item == null || !CustomItemBehaviourStateCanBeJustByte(item) ||
+            !item.TryGetComponent(out CustomItemBehaviour light)) return false;
+        state = LightPowered(item) ? (byte)light.state : (byte)0;
+        return true;
     }
 
     public static Dictionary<GameObject, SyncInfo> SyncRegistry => NetObjectRegistry.SyncRegistry;
@@ -3430,7 +3460,7 @@ static class TorchWet {
             if (!NetObjectRegistry.TryGetSyncInfo((knetid)raw, out SyncInfo si) || si == null || si.IsDestroyed || si.item == null)
                 return;
             Item item = si.item;
-            if (item.id != "torch")
+            if (item.id != "torch" || HiddenInContainer(item))
                 return;
             bool near = plr != null && plr.body != null && Vector2.Distance(plr.body.transform.position, item.transform.position) <= 10f;
             if (!near && !InWetLiquid(item))
@@ -3442,8 +3472,13 @@ static class TorchWet {
         };
     }
 
+    // Container.LoadItem disables the item's renderer when itemsVisible is false.
+    // Vanilla OnWillRenderObject then stops refreshing wetTime, even with an open bag UI.
+    internal static bool HiddenInContainer(Item item) =>
+        item.TryGetParentContainer(out var box) && !box.itemsVisible;
+
     public static bool InWetLiquid(Item item) {
-        if (item == null || WorldGeneration.world == null || FluidManager.main == null)
+        if (item == null || WorldGeneration.world == null || FluidManager.main == null || HiddenInContainer(item))
             return false;
         Vector2 p = item.transform.position;
         if (Mathf.Abs(p.x) >= WorldGeneration.world.halfWidth || Mathf.Abs(p.y) >= WorldGeneration.world.halfHeight)
@@ -3457,7 +3492,7 @@ static class TorchWet {
     }
 
     public static void Report(Item item) {
-        if (!Net.IsClient || Net.IsServer || item == null || item.id != "torch")
+        if (!Net.IsClient || Net.IsServer || item == null || item.id != "torch" || HiddenInContainer(item))
             return;
         if (!NetObjectRegistry.TryGetSyncInfo(item, out SyncInfo si) || si == null || si.IsDestroyed)
             return;

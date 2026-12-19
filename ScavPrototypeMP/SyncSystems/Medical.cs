@@ -910,7 +910,7 @@ PlayerCamera.main.StartCoroutine(PlayerCamera.main.LastStandSequence());
 body.triedRollingLastStand = triedRollingLastStand;
 body.succesfullyRolledLastStand = succesfullyRolledLastStand;
 
-if (mindwiped && body.mindWipe == null) {
+if (mindwiped && !body.IsMindwiped()) {
 body.mindWipe = body.GetOrAddComponent<MindwipeScript>();
 body.mindWipe.active = true;
 // Drug-induced mindwipe sets the active flag without running WipeRoutine.

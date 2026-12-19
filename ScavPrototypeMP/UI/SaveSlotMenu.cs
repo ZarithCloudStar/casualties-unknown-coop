@@ -71,8 +71,16 @@ internal static class SaveSlotMenu {
         if (work != null && work.IsCompleted) {
             var error = work.Exception;
             work = null;
-            if (error == null) { message = migration.Step; migration = null; }
-            else message = migration.Step + "\n" + error.GetBaseException().Message + "\n原档保留。关闭后可重试。";
+            message = migration.Step;
+            if (error != null) message += "\n" + error.GetBaseException().Message + "\n原档保留。关闭后可重试。";
+            if (error != null || migration.FirstFailure != null)
+                log.warn($"SLOTS: {message}\n首个坏档 {migration.FirstFailure}\n报告 {migration.Report}");
+            if (migration.FirstFailure != null) {
+                string failure = migration.FirstFailure.Replace(SaveSlots.Store.LegacyRoot, "");
+                message += "\n首个坏档 " + (failure.Length > 180 ? "…" + failure.Substring(failure.Length - 180) : failure);
+            }
+            if (migration.Report != null) message += "\n报告 .coop4/" + System.IO.Path.GetFileName(migration.Report);
+            if (error == null) migration = null;
         }
         if (accept != null && !Net.IsRunning && !IsTransferOpen) ClosePicker();
     }

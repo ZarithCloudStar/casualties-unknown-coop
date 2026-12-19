@@ -8,6 +8,7 @@ namespace Together;
 // Clear connection-scoped state before the id goes back to the pool.
 internal static class PlayerSessionState {
     internal static void Forget(knetid id) {
+        MinigameMPManager.Server_ForgetPlayer(id);
         CraftCommit.Forget(id);
         MoveCommit.Forget(id);
         FallCatch.Forget(id.id);

@@ -95,17 +95,26 @@ internal sealed class SaveSlotStore {
             json.Append(buffer, 0, read);
         }
         var j = JObject.Parse(json.ToString());
-        foreach (string key in "biome character cId cAge cVer cHeight totalTraveled caloriesConsumed endlessLoops".Split(' '))
-            if (j[key]?.Type != JTokenType.Integer || j.Value<long>(key) != j.Value<int>(key)) throw new InvalidDataException(file + " / " + key);
-        foreach (string key in "runTime lootRarity trapRarity".Split(' '))
-            if (!(j[key]?.Type is JTokenType.Float or JTokenType.Integer) || !float.IsFinite(j.Value<float>(key)))
-                throw new InvalidDataException(file + " / " + key);
+        void Require(string key, JTokenType type) {
+            if (j[key] == null) throw new InvalidDataException($"{file} / {key} 缺失");
+            if (j[key].Type != type)
+                throw new InvalidDataException($"{file} / {key} 类型错误，需要 {type}，实际为 {j[key].Type}");
+        }
+        foreach (string key in "biome character cId cAge cVer cHeight totalTraveled caloriesConsumed endlessLoops".Split(' ')) {
+            Require(key, JTokenType.Integer);
+            if (!int.TryParse(j[key].ToString(), out _)) throw new InvalidDataException($"{file} / {key} 超出 Int32 范围");
+        }
+        foreach (string key in "runTime lootRarity trapRarity".Split(' ')) {
+            if (j[key]?.Type != JTokenType.Integer) Require(key, JTokenType.Float);
+            if (!float.IsFinite(j.Value<float>(key))) throw new InvalidDataException($"{file} / {key} 不是有限数值");
+        }
         foreach (string key in "limbs items itemComponents limbComponents runSettings lastHappiness".Split(' '))
-            if (!(j[key] is JArray)) throw new InvalidDataException(file + " / " + key);
-        if (!(j["body"] is JObject) || !(j["bodyComponents"] is JObject) || !(j["savedRecipeData"]?["saved"] is JArray)
-            || j["isMercRun"]?.Type != JTokenType.Boolean || j["cheatedSave"]?.Type != JTokenType.Boolean
-            || j["itemComponents"].Count() < j["items"].Count() || j["limbComponents"].Count() < j["limbs"].Count())
-            throw new InvalidDataException("角色结构不完整 " + file);
+            Require(key, JTokenType.Array);
+        foreach (string key in new[] { "body", "bodyComponents", "savedRecipeData" }) Require(key, JTokenType.Object);
+        if (!(j["savedRecipeData"]["saved"] is JArray)) throw new InvalidDataException(file + " / savedRecipeData.saved 缺失或不是数组");
+        foreach (string key in new[] { "isMercRun", "cheatedSave" }) Require(key, JTokenType.Boolean);
+        if (j["itemComponents"].Count() < j["items"].Count()) throw new InvalidDataException(file + " / itemComponents 数量不足");
+        if (j["limbComponents"].Count() < j["limbs"].Count()) throw new InvalidDataException(file + " / limbComponents 数量不足");
         return j;
     }
     internal static bool Player(string dir) => GetFileName(dir).StartsWith("STEAM_") || GetFileName(dir).StartsWith("NAME_");
@@ -131,18 +140,33 @@ internal sealed class SaveSlotStore {
         stream.Write(bytes, 0, bytes.Length);
         stream.Flush(true);
     }
-    internal static void Seal(string side, SlotHead head, Action<string> validate) {
+    internal static void ValidatePayload(string side, SlotHead head, Action<string> validate) {
         string host = Combine(side, "save.sv");
         head.meta.layer = Check(host).Value<int>("biome");
         head.players = Directory.GetDirectories(side).Where(Player).Select(GetFileName).ToArray();
-        foreach (string id in head.players) Check(Combine(side, id, "save.sv"));
+        foreach (string id in head.players) {
+            string file = Combine(side, id, "save.sv");
+            try { Check(file); }
+            catch (Exception e) when (e is InvalidDataException or JsonException) {
+                if (e.Message.StartsWith(file, StringComparison.Ordinal)) throw;
+                throw new InvalidDataException(file + " / " + e.Message, e);
+            }
+        }
         var rules = JObject.Parse(File.ReadAllText(Combine(side, "mp_rules.json")));
-        if (rules["LEVEL"]?.Type != JTokenType.Boolean || !(rules["PLRPOS"] is JObject) || rules["SAVEID"] == null)
-            throw new InvalidDataException("多人存档头不完整 " + side);
+        if (rules["LEVEL"]?.Type != JTokenType.Boolean) throw new InvalidDataException("mp_rules.json / LEVEL 缺失或不是布尔值");
+        if (!(rules["PLRPOS"] is JObject)) throw new InvalidDataException("mp_rules.json / PLRPOS 缺失或不是对象");
+        if (rules["SAVEID"] == null) throw new InvalidDataException("mp_rules.json / SAVEID 缺失");
         head.meta.modVersion ??= rules.Value<string>("MPVERSION");
         if (head.meta.playerCount <= 0) head.meta.playerCount = Math.Max(1, head.players.Length);
         if (File.Exists(Combine(side,"ending_flow.json"))) JToken.Parse(File.ReadAllText(Combine(side,"ending_flow.json")));
         validate(side);
+    }
+    internal static void Seal(string side, SlotHead head, Action<string> validate) {
+        ValidatePayload(side,head,validate);
+        WriteManifest(side,head);
+    }
+    internal static void WriteManifest(string side, SlotHead head) {
+        string host = Combine(side, "save.sv");
         File.Copy(host, Combine(side, "host_save.sv"));
         if (Hash(host) != Hash(Combine(side,"host_save.sv"))) throw new IOException("主机备份校验失败");
         Json(Combine(side, "manifest.json"), head);

@@ -36,8 +36,28 @@ public GameObject obj;
 public readonly HashSet<ScavPlayer> involved_players = new();
 public readonly HashSet<ScavPlayer> all_players_that_ever_were_involved = new();
 
+internal virtual void OnDisconnect(ScavPlayer player) { }
+
+internal static bool Unavailable(ScavPlayer p) => p == null || !p.HasMinigameState;
+
+// Keep the normal tick free of capturing delegates.
+internal void PruneUnavailable() {
+if (involved_players.RemoveWhere(Unavailable) != 0) ForgetDisconnected(null);
+}
+
+// Also release session-specific state for a participant who exited before disconnecting.
+internal void ForgetDisconnected(knetid? id) {
+bool Gone(ScavPlayer p) => Unavailable(p) || (id.HasValue && p.playerId.Equals(id.Value));
+involved_players.RemoveWhere(Gone);
+all_players_that_ever_were_involved.RemoveWhere(p => {
+if (!Gone(p)) return false;
+if (!ReferenceEquals(p, null)) OnDisconnect(p);
+return true;
+});
+}
+
 public IReadOnlyList<knetid> InvolvedPlayersClientIds(bool ignorehost = false) {
-List<knetid> g = involved_players.Select(p => p.playerId).ToList();
+List<knetid> g = involved_players.Where(p => !Unavailable(p)).Select(p => p.playerId).ToList();
 if (ignorehost) {
 g.Remove(Net.SERVER_CLIENTID);
 }
@@ -76,6 +96,12 @@ new Vector2 (x: 208f, y: -316.85f),
 };
 
 public readonly List<(double, ScavPlayer)> last_shrapnel_movement = new();
+
+internal override void OnDisconnect(ScavPlayer player) {
+for (int i = 0; i < last_shrapnel_movement.Count; i++) {
+if (ReferenceEquals(last_shrapnel_movement[i].Item2, player)) last_shrapnel_movement[i] = default;
+}
+}
 
 
 public override void Init() {
@@ -719,11 +745,18 @@ client_dislocation_mg_ignoretime = Time.realtimeSinceStartupAsDouble;
 }
 
 
+// Called before LES recycles the id. Do not send a force-end to a departing peer.
+internal static void Server_ForgetPlayer(knetid id) {
+foreach (var sess in active_sessions) sess.ForgetDisconnected(id);
+active_sessions.RemoveAll(sess => sess.involved_players.Count == 0);
+}
+
 void CleanUnusedSessions() {
 
 // remove all sessions with no active players
 active_sessions.RemoveAll((sess) => {
 
+sess.PruneUnavailable();
 if (sess.obj == null) {// check if the object was deleted
 
 Server_EndMinigame(sess, false);
@@ -765,10 +798,15 @@ sess.Update();
 void FixedUpdate() {
 if (Net.IsServer) {
 
+// Unity may run several physics ticks before Update or the disconnect callback.
+active_sessions.RemoveAll(sess => {
+sess.PruneUnavailable();
+return sess.involved_players.Count == 0;
+});
 foreach (MinigameSession sess in active_sessions) {
 if (sess.obj != null) {
 foreach (ScavPlayer plr in sess.involved_players) {
-if (!KM.DistanceCheck(plr.pos, sess.obj.transform.position, sess.maxdist) && plr.IsInMinigame) {
+if (plr != null && plr.IsInMinigame && !KM.DistanceCheck(plr.pos, sess.obj.transform.position, sess.maxdist)) {
 Server_ForceEndMinigameForPlayer(plr);
 break; // because foreach doesnt like shit being deleted as its going through it
 }
@@ -780,7 +818,7 @@ continue;
 
 }
 
-sess.FixedUpdate();
+if (sess.involved_players.Count > 0 && !sess.minigame_ended) sess.FixedUpdate();
 
 }
 }
@@ -828,6 +866,7 @@ return dict;
 
 public static void Server_EndMinigame(MinigameSession sess, bool actually_delete_session) {
 if (sess.minigame_ended) {
+if (actually_delete_session) active_sessions.Remove(sess);
 return;
 }
 #if DEBUG
@@ -836,11 +875,7 @@ log.l($"running  Server_EndMinigame");
 sess.minigame_ended = true;
 Note("end session " + sess.session_id + " type " + sess.minigame_type + (actually_delete_session ? " delete" : " keep"));
 
-List<knetid> list = new List<knetid>();
-
-foreach (ScavPlayer plr in sess.involved_players) {
-list.Add(plr.playerId);
-}
+var list = sess.InvolvedPlayersClientIds();
 
 NetDataWriter writer = Net.CreateWriter(NetmsgId.CLIENT_MinigameForceEnd);
 writer.Put(sess.session_id);
@@ -855,16 +890,23 @@ active_sessions.Remove(sess);
 }
 
 public static void Server_PlayerExitedMinigame(ScavPlayer plr) {
-plr.minigame_current_type = 255;
-plr.minigame_currentItem = null;
-plr.minigame_targetobject = new AnyObjectNetId(); // null object
-
+if (MinigameSession.Unavailable(plr)) {
+foreach (var sess in active_sessions) sess.ForgetDisconnected(null);
+return;
+}
 foreach (MinigameSession sess in active_sessions) {
 sess.involved_players.Remove(plr);
 }
+plr.minigame_current_type = 255;
+plr.minigame_currentItem = null;
+plr.minigame_targetobject = new AnyObjectNetId(); // null object
 }
 
 public static void Server_ForceEndMinigameForPlayer(ScavPlayer plr) {
+if (MinigameSession.Unavailable(plr)) {
+Server_PlayerExitedMinigame(plr);
+return;
+}
 Note("force end " + plr.MinigameType + " session " + plr.minigame_session);
 
 Server_PlayerExitedMinigame(plr);
@@ -894,6 +936,7 @@ writer.Put(session.minigame_type);
 List<ScavPlayer> all_possible_plrs = new();
 foreach (ScavPlayer iplr in session.involved_players) {
 
+if (MinigameSession.Unavailable(iplr)) continue;
 all_possible_plrs.Add(iplr);
 plrids.Add(iplr.playerId);
 }

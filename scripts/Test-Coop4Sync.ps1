@@ -16,11 +16,11 @@ function Assert-CoopCheck([bool]$ok, [string]$label) {
     "PASS $Configuration $label"
 }
 
-$version = '5.5.9-Coop'
+$version = '5.5.9-Coop1'
 Assert-CoopCheck ($assembly.GetName().Version -eq [version]'5.5.9.0' -and
     [Together.MyPluginInfo]::PLUGIN_VERSION -eq '5.5.9' -and
     [Together.BuildInfo]::MOD_VERSION -eq $version -and [Together.BuildInfo]::UPDATE_VERSION -eq $version -and
-    "V1.1.0_MPv$([Together.BuildInfo]::NETWORK_VERSION)" -eq 'V1.1.0_MPv5.5.9-Coop') 'assembly, plugin, update and protocol versions'
+    "V1.1.0_MPv$([Together.BuildInfo]::NETWORK_VERSION)" -eq 'V1.1.0_MPv5.5.9-Coop1') 'assembly, plugin, update and protocol versions'
 $compare = $assembly.GetType('Together.ReleaseUpdate', $true).GetMethod('Compare', [Reflection.BindingFlags]'NonPublic,Static')
 Assert-CoopCheck ($compare.Invoke($null, @($version,'5.5.8-Coop4')) -gt 0 -and
     $compare.Invoke($null, @("v$version",$version)) -eq 0) 'recognize older Coop upgrade and same-version tag'

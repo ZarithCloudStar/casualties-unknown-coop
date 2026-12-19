@@ -6,7 +6,7 @@ import sys
 
 repo = Path(__file__).resolve().parents[1]
 dist = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("F:/cu-port/dist")
-version = "5.5.9-Coop"
+version = "5.5.9-Coop1"
 notes = repo / "docs" / "安装教程.txt"
 output = dist / f"CasualtiesUnknownCoop-{version}.zip"
 ship = repo / "build/coop4-ShipFullgame"

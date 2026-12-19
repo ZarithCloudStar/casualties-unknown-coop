@@ -17,7 +17,7 @@ def check_split():
     for project in ("CuSave.Contracts/CuSave.Contracts.csproj","CuSave/CuSave.csproj","ScavPrototypeMP/CasualtiesTogether.csproj"):
         ET.fromstring(text(project))
     props=ET.fromstring(text("Directory.Build.props"))
-    check(all(props.findtext(".//"+k)=="5.5.9-Coop" for k in ("ModVersion","NetworkVersion","UpdateReleaseVersion")) and
+    check(all(props.findtext(".//"+k)=="5.5.9-Coop1" for k in ("ModVersion","NetworkVersion","UpdateReleaseVersion")) and
           '"_MPv" + BuildInfo.NETWORK_VERSION' in coop("ScavMultiplayer.cs"),"Coop runtime / handshake / update versions")
     abi=text("CuSave.Contracts/Contracts.cs")
     check(set(re.findall(r"^using (.*?);",abi,re.M))=={"System"} and

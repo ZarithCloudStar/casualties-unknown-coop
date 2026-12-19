@@ -11,7 +11,8 @@ namespace Together;
 [HarmonyPatch(typeof(Item), nameof(Item.Update))]
 internal static class ItemUpdateAffectGuard {
     static bool Prefix(Item __instance) {
-        if (!Net.IsRunning || __instance == null) return true;
+        // ShutdownReset clears IsRunning before Unity finishes this frame's Updates.
+        if ((!Net.IsRunning && !WorldSnapshotTransfer.ClientAbortingThisFrame) || __instance == null) return true;
         if (__instance.affect == null && __instance.transform.parent == null) return false;
         return true;
     }

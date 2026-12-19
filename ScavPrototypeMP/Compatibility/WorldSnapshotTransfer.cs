@@ -42,6 +42,8 @@ internal static class WorldSnapshotTransfer {
     static string loadingToken, loadingPhase;
     static float phaseStarted, nextLoadingText;
     static bool clientLoading, requestedAgain;
+    static int clientAbortFrame = -1;
+    internal static bool ClientAbortingThisFrame => Failed && clientAbortFrame == Time.frameCount;
     static readonly Dictionary<knetid, string> acknowledged = new();
     static readonly HashSet<knetid> sending = new();
     static readonly HashSet<knetid> rejected = new();
@@ -71,32 +73,58 @@ internal static class WorldSnapshotTransfer {
         lastProgress = began = Time.realtimeSinceStartup; session = Session;
         acknowledged.Clear(); sending.Clear(); rejected.Clear(); expectedAck.Clear(); clientObjects.Clear();
     }
-    internal static int Key(GameObject go) {
+    internal static int Key(GameObject go, string resource) {
         var marker = go.GetComponent<WorldSnapshotRestored>() ?? go.AddComponent<WorldSnapshotRestored>();
         if (marker.networkKey == 0) marker.networkKey = ++nextKey;
+        marker.capturedResource = resource;
         return marker.networkKey;
     }
     internal static void Track(GameObject go, int key) {
         (go.GetComponent<WorldSnapshotRestored>() ?? go.AddComponent<WorldSnapshotRestored>()).networkKey = key;
         if (Net.IsClient && !clientObjects.TryAdd(key, go)) throw new InvalidDataException("Duplicate checkpoint network key.");
     }
-    internal static GameObject Take(int key, string resource) {
-        if (!Net.IsClient || key == 0 || !clientObjects.TryGetValue(key, out var go)) return null;
-        clientObjects.Remove(key);
-        if (go == null) return null;
-        if (SyncInfo.GetItemID(go) != resource) { Fail("Checkpoint entity resource mismatch."); return null; }
-        return go;
+    static string Brief(string value) => string.IsNullOrEmpty(value) ? "<empty>" :
+        SessionLog.OneLine(value.Length > 96 ? value.Substring(0, 96) : value);
+
+    internal static void WriteKey(SyncInfo sync) {
+        var marker = sync.go != null ? sync.go.GetComponent<WorldSnapshotRestored>() : null;
+        int key = marker?.networkKey ?? 0;
+        if (sync.checkpointKey.Value == key) return;
+        sync.checkpointKey.Value = key;
+        if (!Net.IsServer || marker == null || marker.capturedResource == null || marker.capturedResource == sync.resourceId.Value) return;
+        SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: side=server key={marker.networkKey} entity={sync.Id}:{sync.Version} " +
+            $"Applied={Applied} Applying={Applying} expected={Brief(sync.resourceId.Value)} actual={Brief(marker.capturedResource)} object={Brief(marker.name)}");
     }
     internal static void MarkNetworkInstance(GameObject go, int key) {
         if (key != 0) (go.GetComponent<WorldSnapshotRestored>() ?? go.AddComponent<WorldSnapshotRestored>()).networkKey = key;
     }
-    internal static void Adopt(SyncInfo sync) {
-        if (!Net.IsClient || !SnapshotMode || !Applied || sync.checkpointKey.Value == 0 ||
-            !clientObjects.TryGetValue(sync.checkpointKey.Value, out var saved) || saved == null) return;
+    // One lookup for both a new construct and an existing replica receiving its key late.
+    // Keep the saved root available across failed prefab/parent retries.
+    internal static bool TryAdopt(SyncInfo sync, out GameObject stale) {
+        stale = null;
+        int key = sync.checkpointKey.Value;
+        if (!Net.IsClient || !SnapshotMode || key == 0 || !clientObjects.TryGetValue(key, out var saved)) return true;
+        if (saved == null) { clientObjects.Remove(key); return true; }
+        string expected = sync.resourceId.Value;
+        if (string.IsNullOrEmpty(expected)) return false;
+        string actual = SyncInfo.GetItemID(saved);
+        if (actual != expected) {
+            // Applied precedes WorldPlacePlayer and the final loading coroutine.
+            bool recover = Applied && !Applying && !clientLoading && !Failed;
+            var marker = saved.GetComponent<WorldSnapshotRestored>();
+            if (!recover || marker == null || !marker.mismatchLogged) {
+                if (marker != null) marker.mismatchLogged = true;
+                SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: side=client resource mismatch key={key} entity={sync.Id}:{sync.Version} " +
+                    $"Applied={Applied} Applying={Applying} loading={clientLoading} expected={Brief(expected)} actual={Brief(actual)} " +
+                    $"object={Brief(saved.name)} action={(recover ? "use LES" : "reject")}");
+            }
+            if (!recover) { Fail("Checkpoint entity resource mismatch."); return false; }
+            stale = saved;
+            return true;
+        }
+        clientObjects.Remove(key);
         var prior = sync.go;
-        if (prior == saved) { clientObjects.Remove(sync.checkpointKey.Value); return; }
-        var adopted = Take(sync.checkpointKey.Value, sync.resourceId.Value);
-        if (adopted == null) return;
+        if (prior == saved) return true;
         // The key can arrive after an early LES construct or a baseline. Replace
         // that provisional mesh, retaining the entity and the exact saved root.
         if (prior != null) {
@@ -104,13 +132,33 @@ internal static class WorldSnapshotTransfer {
             NetObjectRegistry.SyncRegistry.Remove(prior);
             prior.SetActive(false); UnityEngine.Object.Destroy(prior);
         }
-        sync.go = adopted; sync.tracker = null;
+        sync.go = saved; sync.tracker = null;
+        return true;
+    }
+    internal static void FinishReplacement(SyncInfo sync, GameObject stale) {
+        int key = sync.checkpointKey.Value;
+        if (sync.go == null || !clientObjects.TryGetValue(key, out var saved) || saved != stale) return;
+        clientObjects.Remove(key);
+        MarkNetworkInstance(sync.go, key);
+        if (saved == sync.go || NetObjectRegistry.IsRegistered(saved) || EndingLabObjects.SceneCritical(saved)) return;
+        // Container contents have independent keys/LES lifetimes. Unity destroys
+        // the entire hierarchy even for inactive children.
+        var parent = sync.go.GetComponent<Container>() != null ? sync.go.transform : null;
+        for (int i = saved.transform.childCount - 1; i >= 0; --i) {
+            var child = saved.transform.GetChild(i);
+            if (child.GetComponent<WorldSnapshotRestored>() != null || child.GetComponent<SyncInfoGameObjectTracker>() != null)
+                child.SetParent(parent, true);
+        }
+        ChunkSleep.Drop(saved);
+        saved.SetActive(false);
+        UnityEngine.Object.Destroy(saved);
     }
     internal static bool SpawnAllowed(knetid id) => !Failed && (!SnapshotMode || (Applied && acknowledged.TryGetValue(id, out var token) && token == Token));
     internal static void Fail(string reason) {
         SessionLog.Event("WORLD SNAPSHOT FAILED", reason);
         if (Failed) return;
         Failed = true; Applying = false; incoming = null; received = null;
+        if (Net.IsClient) clientAbortFrame = Time.frameCount;
         clientLoading = false;
 #if TESTING
         WorldCheckpointRegression.RecordFailure(reason);

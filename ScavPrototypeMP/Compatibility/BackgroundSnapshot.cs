@@ -116,7 +116,7 @@ internal static class BackgroundSnapshot {
                 WorldObjectSnapshot.CaptureFields(map.transform, "", components);
                 document.backgrounds.Add(new WorldBackgroundRecord {
                     components = components, hasPump = LifepodPumpSync.HasPump(map.gameObject),
-                    networkKey = WorldSnapshotTransfer.SnapshotMode ? WorldSnapshotTransfer.Key(map.gameObject) : 0,
+                    networkKey = WorldSnapshotTransfer.SnapshotMode ? WorldSnapshotTransfer.Key(map.gameObject, id) : 0,
                     template = id, shape = shape, matrix = matrix, color = new[] { color.r, color.g, color.b, color.a },
                     health = building.GetHealth(), active = ChunkSleep.SnapshotActive(map.gameObject), visible = renderer == null || renderer.enabled,
                     backgroundified = tracker != null && tracker.is_backgroundified

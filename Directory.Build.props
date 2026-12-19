@@ -4,12 +4,12 @@
 	<PropertyGroup>
 
 		<!-- CUCoreLib 1.2 fullgame baseline preview. -->
-		<ModVersion>5.5.9-Coop</ModVersion>
+		<ModVersion>5.5.9-Coop1</ModVersion>
 		<FullModVersion>$(ModVersion)</FullModVersion>
 		<!-- Wire/protocol identity; intentionally separate from the package version. -->
-		<NetworkVersion>5.5.9-Coop</NetworkVersion>
+		<NetworkVersion>5.5.9-Coop1</NetworkVersion>
 		<!-- Release identity for the local update checker only; never changes the wire version. -->
-		<UpdateReleaseVersion>5.5.9-Coop</UpdateReleaseVersion>
+		<UpdateReleaseVersion>5.5.9-Coop1</UpdateReleaseVersion>
 
 		<!-- VS/solution builds set SolutionDir; direct `dotnet build <project>` does not. -->
 		<SlnRoot Condition="'$(SlnRoot)' == '' and '$(SolutionDir)' != ''">$(SolutionDir)</SlnRoot>

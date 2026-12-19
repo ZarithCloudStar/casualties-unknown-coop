@@ -17,7 +17,11 @@ using Object = UnityEngine.Object;
 namespace Together;
 
 // Also marks the two Start methods whose generation-only side effects must not replay.
-internal sealed class WorldSnapshotRestored : MonoBehaviour { internal int networkKey; }
+internal sealed class WorldSnapshotRestored : MonoBehaviour {
+    internal int networkKey;
+    internal string capturedResource;
+    internal bool mismatchLogged;
+}
 
 internal static class WorldObjectSnapshot {
     internal static bool Instantiating;
@@ -405,7 +409,7 @@ internal static class WorldObjectSnapshot {
         var p = transform.position; var r = transform.rotation; var s = transform.localScale;
         var item = go.GetComponent<Item>(); var building = go.GetComponent<BuildingEntity>();
         var record = new WorldObjectRecord {
-            networkKey = WorldSnapshotTransfer.SnapshotMode ? WorldSnapshotTransfer.Key(go) : 0,
+            networkKey = WorldSnapshotTransfer.SnapshotMode ? WorldSnapshotTransfer.Key(go, resource) : 0,
             id = id, parent = parent, resource = resource, building = building != null, container = go.GetComponent<Container>() != null,
             active = ChunkSleep.SnapshotActive(go), position = new[] { p.x, p.y, p.z }, rotation = new[] { r.x, r.y, r.z, r.w }, scale = new[] { s.x, s.y, s.z },
             condition = item != null ? item.condition : building.GetHealth(), velocity = new float[2]

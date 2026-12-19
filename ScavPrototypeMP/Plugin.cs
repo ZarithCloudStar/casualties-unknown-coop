@@ -675,7 +675,7 @@ namespace Together {
                 if (arg == ("--mp-ip-port")) {
                     i++; if (i == args.Length) break; arg = args[i];
 
-                    UIMainMenu.USERINPUT_IPPORT = arg;
+                    UIMainMenu.SetCommandLineIpPort(arg);
                 }
                 if (arg == ("--mp-setname")) {
                     i++; if (i == args.Length) break; arg = args[i];

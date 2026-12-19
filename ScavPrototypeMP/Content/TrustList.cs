@@ -212,8 +212,10 @@ internal static class TrustPermissions {
     internal static bool SleepAllowed(Body body) => SleepAllowed(PlayerFor(body));
 
     internal static bool SleepAllowed(ScavPlayer player) {
+        if (!Net.IsRunning)
+            return true;
         ProfileSleep setting = ProfileSleep.HostDecision;
-        if (Net.IsRunning && player != null) {
+        if (player != null) {
             EnsureSession();
             if (player.IsLocal)
                 setting = ProfilePreferences.Sleep;

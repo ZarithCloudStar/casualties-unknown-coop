@@ -1102,11 +1102,7 @@ public class SyncInfo : PredictableEntityLogic {
         }
 #if FULLGAME
         if (WorldSnapshotTransfer.BlockClientObjects) return false;
-        WorldSnapshotTransfer.Adopt(this);
-        if (Net.IsClient && go != null) {
-            WorldSnapshotTransfer.MarkNetworkInstance(go, checkpointKey.Value);
-            ApplyLifepodPump(go);
-        }
+        if (!WorldSnapshotTransfer.TryAdopt(this, out var stale)) return false;
 #endif
         // the slot mesh can still be registered after go was cleared. returning here
         // used to leave go null, so the container byte and the destroy never touched it.
@@ -1114,6 +1110,13 @@ public class SyncInfo : PredictableEntityLogic {
             RebindMesh();
         if (tracker != null && go == null && tracker.gameObject != null && ReferenceEquals(tracker.syncInfo, this))
             go = tracker.gameObject;
+#if FULLGAME
+        if (Net.IsClient && go != null) {
+            if (stale != null) WorldSnapshotTransfer.FinishReplacement(this, stale);
+            else WorldSnapshotTransfer.MarkNetworkInstance(go, checkpointKey.Value);
+            ApplyLifepodPump(go);
+        }
+#endif
         if (tracker != null && go != null) {
             tracker.syncId = Id;
             objectWasSpawned = true;
@@ -1138,6 +1141,9 @@ public class SyncInfo : PredictableEntityLogic {
             }
 
             go = InstantiateResource(resourceId.Value, SpawnNearOwner());
+#if FULLGAME
+            if (stale != null && go != null) WorldSnapshotTransfer.FinishReplacement(this, stale);
+#endif
         }
         if (go != null) {
             objectWasSpawned = true;
@@ -1235,8 +1241,6 @@ public class SyncInfo : PredictableEntityLogic {
 
     GameObject InstantiateResource(string resourceId, in Vector2 pos) {
 #if FULLGAME
-        var checkpointObject = WorldSnapshotTransfer.Take(checkpointKey.Value, resourceId);
-        if (checkpointObject != null) return checkpointObject;
         if (resourceId == LayerBuildingStream.SlimTurretId) {
             var slim = ClaimSlimTurret(pos);
             if (slim != null) return slim;
@@ -1960,7 +1964,7 @@ public class SyncInfo : PredictableEntityLogic {
     internal void WriteObjectIntoPacket() {
         EnsureParts();
 #if FULLGAME
-        checkpointKey.Value = go != null ? (go.GetComponent<WorldSnapshotRestored>()?.networkKey ?? 0) : 0;
+        WorldSnapshotTransfer.WriteKey(this);
         if (_buildLive && _build != null && _build.id != null &&
             _build.id.StartsWith(BuildingEntity_Start_MultiplayerPatch.identified_bg_prefix, StringComparison.Ordinal) &&
             _build.id.IndexOf("Lifepod", StringComparison.OrdinalIgnoreCase) >= 0)

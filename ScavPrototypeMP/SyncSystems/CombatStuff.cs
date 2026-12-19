@@ -31,6 +31,7 @@ private static ushort _hostLightId;
 private struct StateHold {
 public byte state;
 public float until;
+public bool authoritative;
 }
 
 struct PendingUse {
@@ -52,15 +53,26 @@ return false;
 return incoming != held;
 }
 
-internal static void HoldState(ushort id, byte state) {
+internal static void HoldState(ushort id, byte state, bool authoritative = false) {
 if (id == 0) {
 return;
 }
-StateHolds[id] = new StateHold { state = state, until = Time.realtimeSinceStartup + 2f };
+StateHolds[id] = new StateHold { state = state, until = Time.realtimeSinceStartup + 2f, authoritative = authoritative };
+}
+
+internal static void ForgetState(ushort id) {
+if (id != 0) {
+StateHolds.Remove(id);
+}
 }
 
 internal static bool HeldState(ushort id, out byte state) {
+return HeldStateInfo(id, out state, out _);
+}
+
+internal static bool HeldStateInfo(ushort id, out byte state, out bool authoritative) {
 state = 0;
+authoritative = false;
 StateHold hold;
 if (!StateHolds.TryGetValue(id, out hold)) {
 return false;
@@ -70,6 +82,7 @@ StateHolds.Remove(id);
 return false;
 }
 state = hold.state;
+authoritative = hold.authoritative;
 return true;
 }
 
@@ -80,8 +93,12 @@ return;
 }
 if (ItemSync.TryGetItemSyncInfo((knetid)itemId, out SyncInfo si) && (si is not null)) {
 si.ArmPredictedUse();
-if ((si.item is not null) && si.item.TryGetComponent(out CustomItemBehaviour cib) && ItemSync.CustomItemBehaviourStateCanBeJustByte(si.item)) {
-HoldState(itemId, (byte)cib.state);
+if ((si.item is not null) && ItemSync.CustomItemBehaviourStateCanBeJustByte(si.item)) {
+// A light's click delegate can briefly advance state even at zero charge.
+// Never carry that transient state into the local 2s prediction window;
+// the original Update will already have turned the unpowered beam off.
+if (ItemSync.TryGetLightState(si.item, out byte predictedLight)) HoldState(itemId, predictedLight);
+else ForgetState(itemId);
 }
 }
 Multiplayer.Client_SendSimpleMessageToServer((byte)NetmsgId.SERVER_RequestUseItem, (knetid)itemId, bodyNet, true);
@@ -241,8 +258,8 @@ ItemSync.BetterUseItem(target_nb.body, si.item);
 if (DebugHelp._DEV_VISUALISE_NET_EVENTS) DebugHelp.OnNetEvent(Vector2.Lerp(giver.position, target_nb.position, 0.5f), $"S: RequestUseItem {si}");
 
 byte lightState = 255;
-if ((si.go is not null) && (si.item is not null) && si.item.TryGetComponent(out CustomItemBehaviour light) && ItemSync.CustomItemBehaviourStateCanBeJustByte(si.item)) {
-lightState = (byte)light.state;
+if ((si.go is not null) && (si.item is not null) && ItemSync.TryGetLightState(si.item, out byte validLightState)) {
+lightState = validLightState;
 }
 
 var writer = Net.CreateWriter(NetmsgId.CLIENT_RequestUseItemRelay);
@@ -320,7 +337,7 @@ if (DebugHelp._DEV_VISUALISE_NET_EVENTS && ScavPlayer.LocalPlayer != null) Debug
 // the relay used to run the toggle on its own. the snapshot still had the old mode, so the beam blinked.
 if ((lightState != 255) && (si.item is not null) && si.item.TryGetComponent(out CustomItemBehaviour light)) {
 light.state = lightState;
-Body_UseItemInHand_MultiplayerPatch.HoldState(si.syncId, lightState);
+Body_UseItemInHand_MultiplayerPatch.HoldState(si.syncId, lightState, true);
 Sound.Play("flashlighttoggle", si.item.transform.position);
 } else {
 ItemSync.BetterUseItem(target_nb.body, si.item);
@@ -329,7 +346,7 @@ ItemSync.BetterUseItem(target_nb.body, si.item);
 }
 
 internal static void SendLightMode(SyncInfo si, NetBody nb) {
-if ((si is null) || (si.item is null) || !si.item.TryGetComponent(out CustomItemBehaviour light)) {
+if ((si is null) || (si.item is null) || !ItemSync.TryGetLightState(si.item, out byte validLightState)) {
 return;
 }
 knetid user = nb.plr != null ? nb.plr.playerId : default;
@@ -337,7 +354,7 @@ LiteNetLib.Utils.NetDataWriter writer = Net.CreateWriter(NetmsgId.CLIENT_Request
 writer.Put(user);
 writer.Put(si.syncId);
 writer.Put(nb.netId);
-writer.Put((byte)light.state);
+writer.Put(validLightState);
 Net.Server_SendToClients(DeliveryMethod.ReliableUnordered, writer, clientIds: ServerMain.GetListOfClientIdsExceptThisAndHost(user));
 }
 

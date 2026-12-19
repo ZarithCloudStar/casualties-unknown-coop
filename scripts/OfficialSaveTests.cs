@@ -112,11 +112,89 @@ static class Program {
         Test(!Open() && !(bool)menu.GetField("legacyCheckRequested",flags).GetValue(null) && Digest(deferred)==before &&
             new LegacyMigration(new SaveSlotStore(deferred),_=>{}).Needed, "defer is process-only and never marks legacy files skipped");
     }
+    static void CandidateFailures(string profile, string sample, Action<string> validate) {
+        var store = new SaveSlotStore(profile);
+        var migration = new LegacyMigration(store,validate);
+        string marker = Combine(store.State,"migration.json"), pending = Combine(store.State,"pending");
+        string sp = Combine(profile,"sp_save"), mp = Combine(profile,"mp_save","slots");
+        string valid = Combine(sample,"save.sv");
+        void Bad(string dir, bool missing) {
+            Directory.CreateDirectory(dir);
+            var data = Check(valid);
+            if (missing) data.Remove("character"); else data["character"] = "invalid";
+            using var stream = File.Create(Combine(dir,"save.sv"));
+            using var gzip = new System.IO.Compression.GZipStream(stream,System.IO.Compression.CompressionMode.Compress);
+            using var writer = new StreamWriter(gzip);
+            writer.Write(data.ToString());
+        }
+        Bad(sp,false);
+        var first = Combine(sp,"slots","slot1","current");
+        Bad(first,true);
+        string index = Combine(sp,"slots","slot2");
+        Directory.CreateDirectory(index);
+        File.WriteAllText(Combine(index,"current.json"),"{");
+        string corrupt = Combine(mp,"slot1","current");
+        Copy(sample,corrupt,true);
+        Bad(Combine(corrupt,"NAME_bad"),false);
+        string Old() => Digest(sp)+Digest(mp);
+        string old = Old();
+        for (int i=0;i<2;i++) {
+            bool rejected=false;
+            try { migration.Run(); } catch (InvalidDataException) { rejected=true; }
+            string report = File.ReadAllText(migration.Report);
+            Test(rejected && migration.Needed && !File.Exists(marker) && !Directory.Exists(pending) &&
+                !Directory.GetFiles(profile,"*.sv").Any() && !Directory.EnumerateFileSystemEntries(store.Root).Any() &&
+                old==Old() && report.Contains(Combine(first,"save.sv")) && report.Contains("character 缺失") &&
+                report.Contains(Combine(sp,"save.sv")) && report.Contains("character 类型错误") && report.Contains("String") &&
+                report.Contains(Combine(index,"current.json")) && report.Contains(Combine(corrupt,"NAME_bad","save.sv")) &&
+                !report.Contains(pending), "all corrupt candidates retained and reported, retry " + i);
+        }
+        string good = Combine(sp,"slots","slot3","current");
+        Directory.CreateDirectory(good);
+        File.Copy(valid,Combine(good,"save.sv"));
+        var readOnly = new FileInfo(Combine(good,"save.sv")) { IsReadOnly=true };
+        Copy(sample,Combine(mp,"slot2","current"),true);
+        old = Old();
+        bool aborted = false;
+        try { new LegacyMigration(store, _=>throw new IOException("disk")).Run(); }
+        catch (IOException e) { aborted=e.Message=="disk"; }
+        Test(aborted && !Directory.Exists(pending) && !File.Exists(marker) && old==Old() &&
+            !Directory.GetFiles(profile,"*.sv").Any() && !store.Heads.Any(),"infrastructure failure aborts mixed batch");
+        try { migration.Run(n=>{ if (n==2) throw new IOException("interrupt"); }); }
+        catch (IOException e) when (e.Message=="interrupt") { }
+        Test(!File.Exists(marker) && !Directory.Exists(pending) && old==Old() &&
+            !Directory.GetFiles(profile,"*.sv").Any() && !Directory.EnumerateFileSystemEntries(store.Root).Any(),
+            "mixed publication rollback clears plan and both roots");
+        bool conflict = false;
+        try { migration.Run(n=>{ if (n==1) File.WriteAllText(marker,"foreign"); }); }
+        catch (IOException) { conflict=true; }
+        Test(conflict && File.ReadAllText(marker)=="foreign" && !Directory.Exists(pending) && old==Old() &&
+            !Directory.GetFiles(profile,"*.sv").Any() && !Directory.EnumerateFileSystemEntries(store.Root).Any(),
+            "marker conflict preserves foreign marker and rolls back our publication");
+        File.Delete(marker);
+        migration.Run();
+        var result = JObject.Parse(File.ReadAllText(marker));
+        Test(result["records"].Count()==2 && result.Value<int>("skipped")==4 &&
+            (string)result["records"][0]["source"]==good && (string)result["records"][1]["source"]==Combine(mp,"slot2","current") &&
+            Hash(Directory.GetFiles(profile,"*.sv").Single())==Hash(valid) && store.Ids.SequenceEqual(new[]{2}) &&
+            Directory.GetFileSystemEntries(store.Root).Length==2 && old==Old() && !Directory.Exists(pending) &&
+            File.ReadAllText((string)result["report"]).Contains("character 缺失"), "only valid solo and MP published and marked");
+        readOnly.Refresh();
+        Test(readOnly.IsReadOnly && !new FileInfo(Directory.GetFiles(profile,"*.sv").Single()).IsReadOnly,
+            "read-only source retained, published copy writable");
+        string before = Digest(profile);
+        migration.Run();
+        Test(!migration.Needed && before==Digest(profile),"partial success never reimports skipped saves");
+        Directory.CreateDirectory(pending);
+        Json(Combine(pending,"plan.json"),new { });
+        new SaveSlotStore(profile);
+        Test(!Directory.Exists(pending) && before==Digest(profile),"restart after marker cleans spent plan without rollback");
+    }
     static void Main(string[] args) {
         var root = Combine(args[0],"profile");
         var store = new SaveSlotStore(root);
         var plugin = args[1];
-        const string game = @"D:\steam\steamapps\common\Casualties Unknown";
+        var game = args[4];
         AppDomain.CurrentDomain.AssemblyResolve += (_, request) => {
             string name = new AssemblyName(request.Name).Name + ".dll";
             foreach (string dir in new[] { game + @"\CasualtiesUnknown_Data\Managed",game + @"\BepInEx\core","libs/dlls","libs/dlls/CUCoreLib" }) {
@@ -129,6 +207,7 @@ static class Program {
         Test(!assembly.GetReferencedAssemblies().Any(a=>a.Name.StartsWith("CuSave")), "no CuSave dependency");
         var validate = assembly.GetType("Together.SaveSlots",true).GetMethod("ValidateCore", BindingFlags.NonPublic|BindingFlags.Static);
         void Validate(string dir) => validate.Invoke(null,new object[]{dir,(Action<string>)Console.WriteLine});
+        CandidateFailures(Combine(args[0],"candidate-failures"),args[2],Validate);
         var migration = new LegacyMigration(store,Validate);
         Test(!migration.Needed && store.Root == Combine(root,"mp_save","coop4") && store.LegacyRoot == root &&
             store.State == Combine(root,".coop4"), "empty profile and independent roots");

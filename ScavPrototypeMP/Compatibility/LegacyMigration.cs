@@ -15,6 +15,8 @@ internal sealed class LegacyMigration {
     readonly string root, pending, done;
     readonly Action<string> validate;
     internal volatile string Step;
+    internal string Report { get; private set; }
+    internal string FirstFailure { get; private set; }
     internal LegacyMigration(SaveSlotStore store, Action<string> validate) {
         this.store = store;
         this.validate = validate;
@@ -28,7 +30,7 @@ internal sealed class LegacyMigration {
     // An older plan owns its files until recovery, including any half-published pair.
     internal void SeparateRootSaves() {
         using var gate = Lock();
-        if (!File.Exists(done)) Recover();
+        Recover();
         string journal = Combine(store.State, "relocate.json");
         if (File.Exists(journal)) FinishRelocation(journal);
 
@@ -124,48 +126,55 @@ internal sealed class LegacyMigration {
                 || (Directory.Exists(Combine(path,"slots")) && Directory.GetDirectories(Combine(path,"slots"),"slot*").Any(d =>
                     File.Exists(Combine(d,"current.json")) || Directory.GetDirectories(d).Any(g => File.Exists(Combine(g,"save.sv")))));
         }));
-    static IEnumerable<(string path,int slot,SlotMeta meta)> Sources(string dir) {
-        // Equal host bodies can still represent different worlds or guests.
-        string Identity(string folder) {
-            string body = Hash(Combine(folder,"save.sv"));
-            if (GetFileName(dir) == "sp_save") return body;
-            return body + string.Join("|", Directory.GetFileSystemEntries(folder).Where(p =>
-                (Directory.Exists(p) && Player(p)) || (File.Exists(p) &&
-                (GetFileName(p).StartsWith("world_") || GetFileName(p) is "mp_rules.json" or "ending_flow.json" or "character_choices.txt")))
-                .OrderBy(p=>p,StringComparer.Ordinal).Select(p=>GetFileName(p)+Fingerprint(p)));
-        }
+    // Only source data errors are local to a candidate. Disk, permissions,
+    // backup integrity and publication failures must abort the transaction.
+    static bool BadData(Exception e) => e is InvalidDataException or JsonException or FormatException
+        or OverflowException or InvalidCastException or FileNotFoundException or DirectoryNotFoundException;
+
+    static IEnumerable<(string path,int slot,SlotMeta meta)> Sources(string dir, Action<string,string> skip, Action<string> note) {
         var hashes = new HashSet<string>();
         var slots = Combine(dir,"slots");
         if (Directory.Exists(slots)) foreach (string path in Directory.GetDirectories(slots,"slot*").OrderBy(x => x)) {
-            if (!int.TryParse(GetFileName(path).Substring(4), out int slot) || slot < 1) continue;
-            string index = Combine(path,"current.json");
-            string selected;
-            SlotMeta meta = null;
-            if (File.Exists(index)) {
-                var head = JObject.Parse(File.ReadAllText(index));
-                string generation = head.Value<string>("generation");
-                if (string.IsNullOrEmpty(generation) || generation.IndexOfAny(GetInvalidFileNameChars()) >= 0 ||
-                    generation.EndsWith(".") || generation.EndsWith(" ")) throw new InvalidDataException(index);
-                selected = Combine(path,generation);
-                meta = head["meta"]?.ToObject<SlotMeta>();
-            } else {
-                selected = Directory.GetDirectories(path).Where(d => !GetFileName(d).StartsWith(".") && File.Exists(Combine(d,"save.sv")))
-                    .OrderByDescending(d => File.GetLastWriteTimeUtc(Combine(d,"save.sv"))).FirstOrDefault();
-                if (selected == null) continue;
+            if (!int.TryParse(GetFileName(path).Substring(4), out int slot) || slot < 1) {
+                skip(path, "槽号无效");
+                continue;
             }
-            hashes.Add(Identity(selected));
+            string index = Combine(path,"current.json");
+            string selected = null;
+            SlotMeta meta = null;
+            try {
+                if (File.Exists(index)) {
+                    var head = JObject.Parse(File.ReadAllText(index));
+                    string generation = head["generation"]?.Type == JTokenType.String ? (string)head["generation"] : null;
+                    if (string.IsNullOrWhiteSpace(generation) || generation.IndexOfAny(GetInvalidFileNameChars()) >= 0 ||
+                        generation.EndsWith(".") || generation.EndsWith(" ")) throw new InvalidDataException("generation 缺失或非法");
+                    meta = head["meta"]?.ToObject<SlotMeta>();
+                    selected = Combine(path,generation);
+                } else {
+                    selected = Directory.GetDirectories(path).Where(d => !GetFileName(d).StartsWith(".") && File.Exists(Combine(d,"save.sv")))
+                        .OrderByDescending(d => File.GetLastWriteTimeUtc(Combine(d,"save.sv"))).FirstOrDefault();
+                    if (selected == null) { skip(path,"没有可选的 save.sv"); continue; }
+                }
+                hashes.Add(Hash(Combine(selected,"save.sv")));
+            } catch (Exception e) when (BadData(e)) {
+                skip(selected == null ? index : Combine(selected,"save.sv"), e.Message);
+                continue;
+            }
             meta ??= new SlotMeta();
             meta.name ??= "旧槽位 " + slot;
             yield return (selected,slot,meta);
         }
         var flat = Combine(dir,"save.sv");
-        // Old flat mp_save roots can still claim LEVEL=true after their world
-        // snapshot was retired; when slot storage exists, it is authoritative.
-        // Keep the flat root in the backup but do not fail the whole migration.
-        bool obsoleteMpFlat = GetFileName(dir) == "mp_save" && hashes.Count > 0;
-        if (File.Exists(flat) && !obsoleteMpFlat && !hashes.Contains(Identity(dir))) yield return (dir,0,new SlotMeta { name = "旧平铺存档" });
-        else if (!File.Exists(flat) && hashes.Count == 0 && File.Exists(Combine(dir,"_session","save.sv")))
-            yield return (Combine(dir,"_session"),0,new SlotMeta { name = "旧会话" });
+        if (File.Exists(flat)) {
+            if (GetFileName(dir) == "mp_save" && hashes.Count > 0) note("已有多人槽位，忽略过时平铺档 " + flat);
+            else if (hashes.Contains(Hash(flat))) note("忽略重复平铺档 " + flat);
+            else yield return (dir,0,new SlotMeta { name = "旧平铺存档" });
+        }
+        string session = Combine(dir,"_session");
+        if (File.Exists(Combine(session,"save.sv"))) {
+            if (!File.Exists(flat) && hashes.Count == 0) yield return (session,0,new SlotMeta { name = "旧会话" });
+            else note("忽略非当前会话 " + session);
+        }
     }
     // The plan is durable before the first rename. A missing staged entry
     // plus matching content identifies our own move after an interrupted run.
@@ -176,9 +185,27 @@ internal sealed class LegacyMigration {
         return string.Join("|", Directory.GetFileSystemEntries(path).OrderBy(x => x,StringComparer.Ordinal)
             .Select(f => GetFileName(f) + ":" + Fingerprint(f)));
     }
+    // File.Copy preserves Windows read-only attributes. Only clear them on
+    // staged copies so both rollback and subsequent in-game saves can write.
+    static void MakeWritable(string path) {
+        Regular(path);
+        if (Directory.Exists(path)) {
+            foreach (var child in Directory.GetFileSystemEntries(path)) MakeWritable(child);
+        } else {
+            var file = new FileInfo(path);
+            if (file.IsReadOnly) file.IsReadOnly = false;
+        }
+    }
     void Recover() {
         if (!Directory.Exists(pending)) return;
         Regular(pending);
+        // Only our successful rename consumes result.json. A competing marker
+        // leaves it staged, so we must still undo this plan's moves.
+        if (File.Exists(done) && File.Exists(Plan) && !File.Exists(Combine(pending,"result.json"))) {
+            File.Delete(Plan);
+            if (!Directory.EnumerateFileSystemEntries(pending).Any()) Directory.Delete(pending);
+            return;
+        }
         if (File.Exists(Plan)) {
             var entries = JsonConvert.DeserializeObject<Dictionary<string,string>>(File.ReadAllText(Plan));
             foreach (var entry in entries.OrderByDescending(e => e.Key.EndsWith(".sv"))) {
@@ -197,53 +224,79 @@ internal sealed class LegacyMigration {
                 if (Directory.Exists(dest)) Directory.Move(dest,src); else File.Move(dest,src);
             }
         }
+        MakeWritable(pending);
         Directory.Delete(pending,true);
     }
     internal void Run(Action<int> afterMove = null) {
         using var gate = Lock();
-        if (!Needed) return;
+        FirstFailure = Report = null;
         Step = "恢复上次事务";
         Recover();
-        string backup = Combine(store.State,"backup-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N"));
-        Step = "1/4 复制并校验旧档";
-        foreach (var name in new[] {"sp_save","mp_save"}) {
-            var source = Combine(root,name);
-            if (Directory.Exists(source)) Copy(source,Combine(backup,name), excludeDirectory: name == "mp_save" ? GetFileName(store.Root) : null);
-        }
-        Directory.CreateDirectory(pending);
+        if (!Needed) return;
+        string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N");
+        string backup = Combine(store.State,"backup-" + stamp);
+        string report = Combine(store.State,"migration-report-" + stamp + ".txt");
         var records = new List<SlotHead>();
-        var ids = new HashSet<int>(store.Ids);
+        int skipped = 0;
+        void Note(string text) => File.AppendAllText(report, text.Replace(backup, root).Replace('\r',' ').Replace('\n',' ') + Environment.NewLine);
+        void Skip(string path, string reason) {
+            skipped++;
+            string failure = (reason.StartsWith(path, StringComparison.Ordinal) ? reason : path + "  " + reason).Replace(backup,root);
+            FirstFailure ??= failure;
+            Note("跳过，原档保留 " + failure);
+        }
         try {
+            Step = "1/4 复制并校验旧档";
+            File.WriteAllText(report, $"备份 {backup}\n完成标记 {done}（写入后才算提交）\n");
+            Report = report;
+            foreach (var name in new[] {"sp_save","mp_save"}) {
+                var source = Combine(root,name);
+                if (Directory.Exists(source)) Copy(source,Combine(backup,name), excludeDirectory: name == "mp_save" ? GetFileName(store.Root) : null);
+            }
+            Directory.CreateDirectory(pending);
+            var ids = new HashSet<int>(store.Ids);
             foreach (var mode in new[] {"sp_save","mp_save"}) {
                 string folder = Combine(backup,mode);
                 if (!Directory.Exists(folder)) continue;
-                foreach (var old in Sources(folder)) {
+                foreach (var old in Sources(folder, Skip, Note)) {
                     Step = "2/4 检查 " + mode + " / " + old.meta.name;
                     string source = Combine(root,old.path.Substring(backup.Length+1));
+                    string body = Combine(old.path,"save.sv");
                     bool mp = mode == "mp_save";
                     int slot = old.slot;
-                    if (mp && (slot == 0 || !ids.Add(slot))) {
+                    if (mp && (slot == 0 || ids.Contains(slot))) {
                         slot = 1;
-                        while (!ids.Add(slot)) slot++;
+                        while (ids.Contains(slot)) slot++;
                     }
                     string id = (mp ? "coop4-" : "solo-") + Guid.NewGuid().ToString("N");
                     var head = new SlotHead { source = source, slot = slot, player = mp ? "host" : "solo",
                         destination = id + ".sv", meta = old.meta };
                     if (head.meta.savedAtUnix <= 0)
-                        head.meta.savedAtUnix = new DateTimeOffset(File.GetLastWriteTimeUtc(Combine(old.path,"save.sv"))).ToUnixTimeSeconds();
+                        head.meta.savedAtUnix = new DateTimeOffset(File.GetLastWriteTimeUtc(body)).ToUnixTimeSeconds();
+                    string side = Combine(pending,id + ".coop");
+                    try {
+                        if (mp) ValidatePayload(old.path,head,validate);
+                        else Check(body);
+                    } catch (Exception e) when (BadData(e)) {
+                        Skip(body,e.Message);
+                        continue;
+                    }
                     if (mp) {
-                        string side = Combine(pending,id + ".coop");
                         Copy(old.path,side,true);
-                        Seal(side,head,validate);
+                        WriteManifest(side,head);
                     }
                     string anchor = Combine(pending,head.destination);
-                    File.Copy(Combine(old.path,"save.sv"),anchor);
-                    Check(anchor);
+                    File.Copy(body,anchor);
+                    if (Hash(body) != Hash(anchor)) throw new IOException("迁移副本校验失败 " + source);
+                    if (mp) ids.Add(slot);
                     records.Add(head);
+                    Note($"已校验 {body} → {Combine(mp ? store.Root : root,head.destination)}");
                 }
             }
-            if (records.Count == 0) throw new IOException("没有可读的旧档，请检查 current.json");
+            Note($"校验通过 {records.Count} 份，跳过坏档 {skipped} 份");
+            if (records.Count == 0) throw new InvalidDataException("没有可迁移的旧档，未写完成标记。");
             Step = "3/4 校验提交清单";
+            MakeWritable(pending);
             var files = Directory.GetFileSystemEntries(pending).OrderBy(p => p.EndsWith(".sv")).ToArray();
             bool Multiplayer(string path) => GetFileName(path).StartsWith("coop4-", StringComparison.Ordinal);
             string Target(string path) => Combine(Multiplayer(path) ? store.Root : root, GetFileName(path));
@@ -252,7 +305,7 @@ internal sealed class LegacyMigration {
                     var target = ChangeExtension(Target(file),ext);
                     if (File.Exists(target) || Directory.Exists(target)) throw new IOException("目标已存在 " + target);
                 }
-            Json(Combine(pending,"result.json"),new {backup, records});
+            Json(Combine(pending,"result.json"),new {backup, records, report, skipped});
             Json(Plan + ".tmp",files.ToDictionary(file => (Multiplayer(file) ? "mp/" : "sp/") + GetFileName(file), Fingerprint));
             File.Move(Plan + ".tmp", Plan);
             int n = 0;
@@ -263,12 +316,21 @@ internal sealed class LegacyMigration {
                 afterMove?.Invoke(n);
             }
             File.Move(Combine(pending,"result.json"),done);
-        } catch {
+        } catch (Exception e) {
             Recover();
+            if (Report != null) {
+                try { Note("未提交，原档保留 " + e.Message); }
+                catch (Exception err) when (err is IOException or UnauthorizedAccessException) { Report = null; }
+            }
             throw;
         }
-        try { Directory.Delete(pending,true); } catch (IOException) { }
-        Step = $"已迁移 {records.Count} 个存档。备份位于 .coop4/{GetFileName(backup)}。重新进入主菜单后刷新官方列表。";
+        Step = $"已迁移 {records.Count} 份，跳过坏档 {skipped} 份。原档保留。重新进入主菜单后刷新官方列表。";
+        try {
+            Recover();
+            Note("已提交，完成标记已写入。");
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            Step += "提交后清理或报告追加失败 " + e.Message;
+        }
     }
 }
 #endif

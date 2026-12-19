@@ -1273,11 +1273,11 @@ GUILayout.Label(USERINPUT_IPPORT, GUILayout.MinWidth(ipMinWidth), GUILayout.MaxW
 } else {
 var ipTextStyle = new GUIStyle(GUI.skin.textField);
 ipTextStyle.padding = new RectOffset(8, 8, 2, 2);
-if (_HIDE_IPPORT) {
-USERINPUT_IPPORT = GUILayout.PasswordField(USERINPUT_IPPORT, '*', ipTextStyle, GUILayout.MinWidth(ipMinWidth), GUILayout.MaxWidth(ipMaxWidth), GUILayout.ExpandWidth(true));
-} else {
-USERINPUT_IPPORT = GUILayout.TextField(USERINPUT_IPPORT, ipTextStyle, GUILayout.MinWidth(ipMinWidth), GUILayout.MaxWidth(ipMaxWidth), GUILayout.ExpandWidth(true));
-}
+var address = GetHostIpPort();
+var edited = _HIDE_IPPORT
+    ? GUILayout.PasswordField(address, '*', ipTextStyle, GUILayout.MinWidth(ipMinWidth), GUILayout.MaxWidth(ipMaxWidth), GUILayout.ExpandWidth(true))
+    : GUILayout.TextField(address, ipTextStyle, GUILayout.MinWidth(ipMinWidth), GUILayout.MaxWidth(ipMaxWidth), GUILayout.ExpandWidth(true));
+if (edited != address) EditHostIpPort(edited);
 }
 GUI.skin.label.alignment = TextAnchor.UpperLeft;
 
@@ -1435,12 +1435,14 @@ if (multiplayer_method_menu == 0) {
 if (!Util.GameIsFull() && Multiplayer.SERVER_TOGGLE_SHOULD_HOST_DEDICATED) {
 if (GUILayout.Button(Lang.Get("mmct_startserver"), GUILayout.Height(bigheight))) {
 Multiplayer.DoMultiplayerStatusMessageLog("Start Server clicked!");
+USERINPUT_IPPORT = GetHostIpPort();
 TransportLiteNetLib.OnWantToConnect(USERINPUT_IPPORT, Net.NetType.DedicatedServer);
 Util.PlayUISound(PlayerCamera.UISoundType.MiniClick);
 }
 } else {
 if (GUILayout.Button(Lang.Get("mmct_starthost"), GUILayout.Height(bigheight))) {
 Multiplayer.DoMultiplayerStatusMessageLog("Start Host clicked!");
+USERINPUT_IPPORT = GetHostIpPort();
 TransportLiteNetLib.OnWantToConnect(USERINPUT_IPPORT, Net.NetType.Host);
 Util.PlayUISound(PlayerCamera.UISoundType.MiniClick);
 }
@@ -1529,6 +1531,34 @@ GUILayout.FlexibleSpace();
 
 public static string USERINPUT_IPPORT = Net.IP_LOCALHOST_IPv4 + ":" + Net.DEFAULT_PORT.ToString();
 public static string USERINPUT_NAME = "TEST_NAME";
+
+// The browser and password retries use USERINPUT_IPPORT. Keep the host editor
+// separate so joining another server cannot replace the local hosting address.
+const string HostIpPortKey = "LastHostIpPort";
+static string hostIpPort;
+
+internal static void SetCommandLineIpPort(string value) {
+    USERINPUT_IPPORT = hostIpPort = value;
+}
+
+static bool CanRememberHostIpPort(string value) =>
+    !string.IsNullOrWhiteSpace(value) && Net.TryParseIPPORT(value, out var ip, out _) &&
+    Uri.CheckHostName(ip) != UriHostNameType.Unknown;
+
+static string GetHostIpPort() {
+    if (hostIpPort == null) {
+        var saved = SettingsJsonThing.json.GetString(HostIpPortKey);
+        hostIpPort = CanRememberHostIpPort(saved) ? saved : Net.IP_LOCALHOST_IPv4 + ":" + Net.DEFAULT_PORT;
+    }
+    return hostIpPort;
+}
+
+static void EditHostIpPort(string value) {
+    hostIpPort = value;
+    if (!CanRememberHostIpPort(value)) return;
+    SettingsJsonThing.json.SetString(HostIpPortKey, value.Trim());
+    SettingsJsonThing.MarkDirty();
+}
 
 // Client-side direct IP connect. Lives in the server browser's right panel.
 internal static void ConnectClientViaIp() {
@@ -1744,7 +1774,7 @@ if (real_preset >= 0 && presets.Count() > 0) {
 _GUI____RenderRuleField_PresetName = presets.ElementAt(real_preset);
 bool hostMP3Sources = Multiplayer.rules.AllowClientMP3Sources;
 Multiplayer.rules = Multiplayer.RulesSaver.GetData(_GUI____RenderRuleField_PresetName);
-if (Net.IsClient) Multiplayer.rules.AllowClientMP3Sources = hostMP3Sources;
+if (Multiplayer.IsNetworkActiveAndIsClient()) Multiplayer.rules.AllowClientMP3Sources = hostMP3Sources;
 Multiplayer.ApplyGameRules();
 } else {
 _GUI____RenderRuleField_PresetName = "";
@@ -1759,6 +1789,7 @@ if (can_edit) {
 if (GUILayout.Button(Lang.Get("mmct_reset_rules"))) {
 Util.PlayUISound(PlayerCamera.UISoundType.MiniClick);
 Con.ExecuteCommandAdminNoLog("resetrules");
+RememberMenuRules();
 }
 }
 }
@@ -1828,7 +1859,21 @@ GUILayout.EndScrollView();
 static string _GUI____RenderRuleField_search = "";
 const string LastRulePresetKey = "LastRulePreset";
 
+const string MenuRulesKey = "HostMenuRules";
+
+static void RememberMenuRules() {
+    if (Util.IsInWorld() || Multiplayer.IsNetworkActiveAndIsClient() || DedicatedServer.Active) return;
+
+    // Editing a preset creates an unnamed working copy. Never overwrite the named preset.
+    _GUI____RenderRuleField_PresetChosen = 0;
+    SettingsJsonThing.json.SetString(LastRulePresetKey, "");
+    SettingsJsonThing.json.SetString(MenuRulesKey, Newtonsoft.Json.JsonConvert.SerializeObject(Multiplayer.rules));
+    SettingsJsonThing.MarkDirty();
+}
+
 static void RememberRulePreset(string presetName) {
+if (Multiplayer.IsNetworkActiveAndIsClient()) return;
+if (!string.IsNullOrEmpty(presetName)) SettingsJsonThing.json.DeleteKey(MenuRulesKey);
 SettingsJsonThing.json.SetString(LastRulePresetKey, presetName);
 SettingsJsonThing.json.Save();
 }
@@ -1847,6 +1892,17 @@ Multiplayer.ApplyGameRules();
 } else if (!String.IsNullOrEmpty(presetName)) {
 // a preset removed outside the menu must not leave a stale selection behind.
 RememberRulePreset("");
+} else if (SettingsJsonThing.json.HasKey(MenuRulesKey)) {
+    // Populate a fresh instance so fields added in later builds keep their defaults.
+    object restored = new MultiplayerGameRules();
+    try {
+        Newtonsoft.Json.JsonConvert.PopulateObject(SettingsJsonThing.json.GetString(MenuRulesKey), restored);
+    } catch (Newtonsoft.Json.JsonException ex) {
+        log.warn("Cannot restore host menu rules: " + ex.Message);
+        return;
+    }
+    Multiplayer.rules = (MultiplayerGameRules)restored;
+    Multiplayer.ApplyGameRules();
 }
 }
 
@@ -1857,7 +1913,7 @@ static float _GUI____RenderRuleField_cur_max_width = 0;
 
 static void _GUI____RenderRuleField(FieldInfo fld, bool can_edit, in Rect r2) {
 
-if (Net.IsClient && fld.Name == nameof(MultiplayerGameRules.AllowClientMP3Sources)) can_edit = false;
+if (Multiplayer.IsNetworkActiveAndIsClient() && fld.Name == nameof(MultiplayerGameRules.AllowClientMP3Sources)) can_edit = false;
 
 bool do_tooltip = false;
 string ruleName = Lang.Get("rule_name_" + fld.Name, true) ?? fld.Name;
@@ -1910,12 +1966,13 @@ float floatified = p;
 float newvalue = (float)Math.Round(GUILayout.HorizontalSlider(floatified, attr.min, attr.limit), 1);
 do_tooltip = do_tooltip || UIBullshit.CheckCursorOverlap(GUIUtility.GUIToScreenRect(GUILayoutUtility.GetLastRect()));
 
-fld.SetValueDirect(rulesref, (byte)Mathf.RoundToInt(newvalue));
+byte rounded = (byte)Mathf.RoundToInt(newvalue);
+fld.SetValueDirect(rulesref, rounded);
 
 rulevaluestring = Math.Round(newvalue).ToString() + attr.postfix;
 GUILayout.Label(rulevaluestring, GUILayout.ExpandWidth(false), GUILayout.Width(r2.width * 0.1f));
 
-did_change = newvalue != floatified;
+did_change = rounded != p;
 
 } else if (fld.FieldType == typeof(float)) {
 
@@ -1949,9 +2006,10 @@ did_change = newvalue != (float)ogvalue;
 
 } else if (fld.FieldType == typeof(int) || fld.FieldType == typeof(byte) || fld.FieldType == typeof(ushort)) {
 var actually_parsed = int.TryParse(GUILayout.TextField((ogvalue).ToString()), out var newvalue);
-if (actually_parsed) {
-fld.SetValueDirect(rulesref, newvalue);
-did_change = newvalue.ToString() != ogvalue.ToString();
+if (actually_parsed && (fld.FieldType == typeof(int) ||
+    (newvalue >= 0 && newvalue <= (fld.FieldType == typeof(byte) ? byte.MaxValue : ushort.MaxValue)))) {
+fld.SetValueDirect(rulesref, Convert.ChangeType(newvalue, fld.FieldType));
+did_change = newvalue != Convert.ToInt32(ogvalue);
 }
 } else {
 GUILayout.Label($"[{fld.FieldType.Name}]: {ogvalue} ");
@@ -1969,6 +2027,7 @@ Con.ExecuteCommandAdminNoLog(com);
 }
 } else {
 Multiplayer.ApplyGameRules();
+RememberMenuRules();
 }
 
 }

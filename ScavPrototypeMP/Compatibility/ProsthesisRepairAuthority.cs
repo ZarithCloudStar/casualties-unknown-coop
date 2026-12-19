@@ -56,6 +56,7 @@ internal static class ProsthesisRepairAuthority {
     }
     internal sealed class Session : MinigameMPManager._LimbMedicalMinigameSession {
         internal readonly Dictionary<ScavPlayer, Budget> budgets = new();
+        internal override void OnDisconnect(ScavPlayer player) => budgets.Remove(player);
         public override void OnPlayerJoin(ScavPlayer player) {
             if (CanRepair(player, limb, player.minigame_currentItem, out int count))
                 budgets[player] = new Budget { item = player.minigame_currentItem, maxPatches = count,

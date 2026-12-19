@@ -60,6 +60,7 @@ internal static class DeferredPlayerSaveRestore {
             catch (Exception ex) { log.error($"LOAD: creating deferred bodies failed: {ex}"); yield break; }
             yield return null;
             var waiting = ScavPlayer.ClientIdToPlayerDict.Values.Where(p => p != null).ToList();
+            var admitted = new HashSet<ScavPlayer>(waiting);
             var readyBodies = new Dictionary<ScavPlayer, Body>();
             double bodyDeadline = Time.realtimeSinceStartupAsDouble + 30;
             while (waiting.Count > 0 && Current(world, session)) {
@@ -121,6 +122,9 @@ internal static class DeferredPlayerSaveRestore {
                     break;
                 }
                 yield return null;
+                // Body.Start also defers players admitted while we wait for a peer.
+                foreach (var joined in ScavPlayer.ClientIdToPlayerDict.Values)
+                    if (joined != null && admitted.Add(joined)) waiting.Add(joined);
             }
             slotRestored = Current(world, session) && waiting.Count == 0 && !restoreFailed && !WorldSnapshotTransfer.Failed;
             // Per-player save.sv files each carry their own savedRecipeData.
@@ -131,9 +135,9 @@ internal static class DeferredPlayerSaveRestore {
             WorldMP.OnWorldgenFinish -= finish; pendingRestores--;
             if (Current(world, session)) {
                 foreach (var player in fresh) {
-                    if (player == null || player.body == null) continue;
+                    if (player == null || player.body == null ||
+                        !ScavPlayer.ClientIdToPlayerDict.TryGetValue(player.playerId, out var current) || current != player) continue;
                     StartChallenges.Initialize(player.body, player);
-                    if (player.netBody != null) MedicalSync.Server_QueueSendCharacterHealth(player.netBody, true);
                 }
             }
             if (Current(world, session)) SaveSlots.LoadCompleted(slotRestored);

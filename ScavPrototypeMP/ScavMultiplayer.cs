@@ -974,6 +974,7 @@ y += elsize;
 foreach (var item in MinigameMPManager.active_sessions) {
 var str = "";
 foreach (var plr in item.involved_players) {
+if (plr == null || !plr.HasMinigameState) continue;
 str += plr.playerName + " " + plr.IsInMinigame.ToString() + " " + item.involved_players.Contains(plr).ToString() + " " + plr.minigame_session + " " + plr.minigame_current_type + " | ";
 }
 

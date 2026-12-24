@@ -1708,6 +1708,9 @@ moveDir = (SByteScalarVec2)body.moveDir;
 
 // check if can friendly fire
 public bool CanAttackThisGuy(Body target) {
+if (target == null || target == body) { // suicide bypasses this function anyway
+return false;
+}
 var targetnpc = target.GetComponent<NetBody>();
 if (targetnpc != null) { // dont damage the piggybackers or carriers
 if (carrying_person == targetnpc) {
@@ -1721,9 +1724,6 @@ if (!target.alive) { // ignore the friendly fire since we're doing cannibalizm n
 return true;
 }
 if (!Multiplayer.rules.PVP) {
-return false;
-}
-if (target == body) { // suicide bypasses this function anyway
 return false;
 }
 if (targetnpc != null) { // dont damage the piggybackers or carriers

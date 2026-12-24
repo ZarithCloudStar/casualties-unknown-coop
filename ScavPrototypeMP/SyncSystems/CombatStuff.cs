@@ -2034,29 +2034,48 @@ static void _GunFirePostfix_CheckForHitsAndTellServer(GunScript gun, bool suicid
 var gst = gun.GetOrAddComponent<TrackerGunScript>();
 
 var shotsPerFire = gun.shotsPerFire;
-var body = PlayerCamera.main.body;
+var body = PlayerCamera.main != null ? PlayerCamera.main.body : null;
 if (gst != null) {
 if (!gst.replayingShot) gst.ScanForBody();
 body = gst.body;
 shotsPerFire = gst.shotsPerFire;
 }
+
+if (!Net.IsRunning) {
+Body spBody = body ?? (PlayerCamera.main != null ? PlayerCamera.main.body : null);
+if (spBody == null || gun.barrel == null) return;
+float spRightOrLeft = spBody.isRight ? 1f : -1f;
+for (int i = 0; i < shotsPerFire; i++) {
+TurretScript.Shoot(new FireInfo {
+pos = suicide ? spBody.transform.position : gun.barrel.position,
+dir = (((Vector2)gun.transform.right) + RollVerticalSpread(gun)) * spRightOrLeft,
+doTinnitus = false,
+ignoreBody = !suicide,
+structureDamage = gun.structureDamage,
+animalDamage = gun.animalDamage,
+forceHead = suicide
+});
+}
+return;
+}
+
+if (body == null) return;
 var npc = body.GetNetBody();
 var islocal = !gst.replayingShot && Util.IsBodyLocal(body);
 
 List<SyncInfo> hitBuildings = new(); // Dynamic buildings and explicitly host-owned combat targets.
 List<Limb> hitLimbs = new();
 
-
+float rightorleft = (body.isRight ? 1f : (-1f));
+try {
 if (!islocal && !suicide) {
 TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = true;
 }
 
-
 //OG: GunScript.Fire  V5t4
-float rightorleft = (body.isRight ? 1f : (-1f));
 for (int i = 0; i < shotsPerFire; i++) {
 TurretScript_Shoot_MultiplayerPatch.LastActiveShooterIsSuicide = suicide;
-TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = body.GetNetBody();
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = npc;
 TurretScript_Shoot_MultiplayerPatch.LastActiveShooterGun = gst;
 
 if (gst.override_shoot_trajectory) {
@@ -2086,6 +2105,12 @@ forceHead = false // suicide is handled differently here
 
 hitBuildings.AddRange(TurretScript_Shoot_MultiplayerPatch.JustHitBuildings);
 hitLimbs.AddRange(TurretScript_Shoot_MultiplayerPatch.JustHitLimbs);
+}
+} finally {
+TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = false;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooterIsSuicide = false;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = null;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooterGun = null;
 }
 
 hitLimbs = Util.LimitMaxRepeats(hitLimbs, Math.Min(gst.shotsPerFire, MAX_HITS_PER_LIMB_AT_ONCE)); // limit it so the server wouldnt get mad
@@ -2173,7 +2198,7 @@ GunChamberReplication.SendShot(gunInfo, gun, writer, prediction);
 
 if (suicide && Net.IsServer) {
 // if head wasnt hit, force hit it (this indeed does happen)
-if (!hitLimbs.Contains(npc.head)) {
+if (npc != null && !hitLimbs.Contains(npc.head)) {
 //log.l($"suicide gunshot didnt hit the head lol, forcing it. ");
 
 TurretScript_Shoot_MultiplayerPatch.Stolen_ShootApplyDamageLimb(npc.head, gst, false);
@@ -2181,11 +2206,6 @@ TurretScript_Shoot_MultiplayerPatch.Stolen_ShootApplyDamageLimb(npc.head, gst, f
 }
 
 }
-
-
-
-
-TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = false;
 
 }
 
@@ -2476,7 +2496,9 @@ return false;
 
 // returns false to damage the body
 public static bool Shoot_DidHitABody(RaycastHit2D hit2D) {
-if (!Net.IsRunning) return false;
+if (!Net.IsRunning) {
+return LastActiveShooterGun != null && !LastActiveShooterIsSuicide;
+}
 if (SuppressBodyDamage) return true;
 
 
@@ -2494,6 +2516,16 @@ limb = body.GetClosestLimb(hit2D.point); // original code does it like that, i d
 #if DEBUG
 log.l($"Shoot_DidHitABody limb: {limb}  rayhit:{hit2D.collider.name}");
 #endif
+if (LastActiveShooter != null || LastActiveShooterGun != null) {
+Body shooterBody = (LastActiveShooter != null ? LastActiveShooter.body : null)
+    ?? (LastActiveShooterGun != null ? LastActiveShooterGun.body : null);
+if (!LastActiveShooterIsSuicide && shooterBody != null && body == shooterBody) {
+return true; // a non-suicide gun shot must never hit its own shooter
+}
+if (LastActiveShooter == null) {
+return !(LastActiveShooterIsSuicide && shooterBody != null && body == shooterBody);
+}
+}
 if (LastActiveShooter == null) { // a turret is the shooter
 #if FULLGAME
 if (EndingGuardSync.ServerShotHit(body)) return false;

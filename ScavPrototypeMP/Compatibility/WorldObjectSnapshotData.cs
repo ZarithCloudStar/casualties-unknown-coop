@@ -30,6 +30,34 @@ internal sealed class WorldTraderPlacement {
     public float[] position, desired;
     public float moveMin, moveMax;
     public bool farEnoughToMove, didMove;
+    // Optional for pre-fix checkpoints and unstarted distant traders:
+    // null means inventory was not saved/initialized yet; an empty list means bought out.
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public List<WorldTraderItem> items;
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public WorldTraderState state;
+}
+
+internal sealed class WorldTraderItem {
+    public string id;
+    public bool bought;
+    public int value;
+    public int preference;
+}
+
+internal sealed class WorldTraderState {
+    public bool startedConvo;
+    public float reputation;
+    public float hostility;
+    public int hostileLineTime;
+    public float haggleAmount;
+    public bool freeDressing;
+    public int freeAmount;
+    public bool didHug;
+    public int valueGiven;
+    public int totalValueGiven;
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public float? health;
 }
 
 internal sealed class WorldBackgroundRecord {
@@ -146,6 +174,24 @@ internal static class WorldObjectSnapshotData {
                     !Finite(trader.moveMin) || !Finite(trader.moveMax) || trader.moveMin > trader.moveMax)
                     throw new InvalidDataException("Invalid trader spawn placement.");
                 Vector(trader.position, 3); Vector(trader.desired, 2);
+                if (trader.items != null) {
+                    if (trader.items.Count > 1024) throw new InvalidDataException("Invalid trader item count.");
+                    foreach (var item in trader.items) {
+                        if (item == null || string.IsNullOrWhiteSpace(item.id) || item.id.Length > 256 ||
+                            item.value < 0 || item.value > 1000000 || item.preference < 0 || item.preference > 2)
+                            throw new InvalidDataException("Invalid trader item.");
+                    }
+                }
+                if (trader.state != null) {
+                    var s = trader.state;
+                    if (!Finite(s.reputation) || !Finite(s.hostility) || !Finite(s.haggleAmount) ||
+                        s.hostileLineTime < 0 || s.hostileLineTime > 3 ||
+                        s.freeAmount < 0 || s.freeAmount > 1024 ||
+                        s.valueGiven < 0 || s.valueGiven > ushort.MaxValue ||
+                        s.totalValueGiven < 0 || s.totalValueGiven > ushort.MaxValue ||
+                        (s.health.HasValue && (!Finite(s.health.Value) || s.health.Value <= 200f)))
+                        throw new InvalidDataException("Invalid trader state.");
+                }
             }
         }
         if (document.version >= 2) {

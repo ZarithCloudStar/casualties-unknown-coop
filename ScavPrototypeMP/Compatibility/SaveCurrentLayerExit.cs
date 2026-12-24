@@ -86,7 +86,8 @@ internal static class SaveCurrentLayerExit {
 
     static bool Stable(WorldGeneration world) => Net.IsRunning && Net.IsServer && world != null &&
         ReferenceEquals(WorldGeneration.world, world) && Util.IsWorldGenerated() && world.worldExists &&
-        !Util.IsTutorialWorld() && !world.generatingWorld && !Traverse.Create(world).Field("doingRegen").GetValue<bool>() && !SavesystemPatch.PreserveSave;
+        !Util.IsTutorialWorld() && !world.generatingWorld && !Traverse.Create(world).Field("doingRegen").GetValue<bool>() && !SavesystemPatch.PreserveSave &&
+        !TraderLoadRecovery.IsRestoring;
 
     internal static bool Request() {
         if (!Util.GameIsFull()) return false;

@@ -256,6 +256,7 @@ internal static class WorldObjectSnapshot {
         yield return null;
         if (!Net.IsRunning || batch.world == null || !ReferenceEquals(batch.world, WorldGeneration.world) ||
             !ReferenceEquals(batch.session, WorldSnapshotTransfer.Session)) {
+            if (Net.IsServer) TraderLoadRecovery.Cancel();
             log.warn("LOAD: world object restore cancelled; world/session changed");
             yield break;
         }

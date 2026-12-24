@@ -6,25 +6,55 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using Unity.VisualScripting;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace Together;
 
-// Persist only the inputs to trader spawning/movement. Native Start/TraderCommit
-// still own inventory generation, reputation and all live controller state.
+// Persist trader spawn/movement inputs together with their live inventory and trade state
+// so saving and reloading the same layer never rerolls merchant stock or resets trade limits.
 internal static class TraderLoadRecovery {
+    sealed class RuntimeFlags {
+        internal bool nativeStarted;
+        internal bool restoredInventory;
+    }
+
+    static readonly ConditionalWeakTable<TraderScript, RuntimeFlags> Flags = new();
     static int generation;
     static bool watching;
+    static bool restoring;
     static WorldGeneration observedWorld;
     static object observedSession;
     static int observedLayer;
+
+    static RuntimeFlags FlagsOf(TraderScript trader) => Flags.GetOrCreateValue(trader);
+    internal static bool IsRestoring => restoring && Current(observedWorld, observedSession, generation);
+    internal static void MarkNativeStarted(TraderScript trader) {
+        if (trader != null) FlagsOf(trader).nativeStarted = true;
+    }
+    static bool HasNativeStarted(TraderScript trader) => trader != null && FlagsOf(trader).nativeStarted;
+    internal static bool HasInitializedInventory(TraderScript trader) {
+        if (trader == null) return false;
+        var flags = FlagsOf(trader);
+        return flags.nativeStarted || flags.restoredInventory || (trader.items != null && trader.items.Count > 0);
+    }
+    internal static bool HasPendingRestore(TraderScript trader) {
+        if (!Util.GameIsFull() || !Net.IsServer || trader == null) return false;
+        var watch = trader.GetComponent<TraderLoadWatch>();
+        return watch != null && watch.pendingPlacement != null && Current(observedWorld, observedSession, watch.token);
+    }
+    internal static void Cancel() {
+        restoring = false;
+        watching = false;
+    }
 
     internal static void Capture(WorldObjectDocument document) {
         document.traders = new List<WorldTraderPlacement>();
         var all = Traders();
         var skipped = new Dictionary<string, int>();
-        int inactive = 0, disabled = 0, dead = 0;
+        int inactive = 0, disabled = 0, dead = 0, withInventory = 0;
         foreach (var trader in all) {
             if (!Eligible(trader, out string reason)) {
                 string key = $"res={Resource(trader)} reason={reason}";
@@ -35,21 +65,66 @@ internal static class TraderLoadRecovery {
             if (!trader.gameObject.activeInHierarchy) inactive++;
             if (!trader.enabled) disabled++;
             var position = trader.transform.position;
-            document.traders.Add(new WorldTraderPlacement {
+            var placement = new WorldTraderPlacement {
                 resource = Resource(trader), position = new[] { position.x, position.y, position.z },
                 desired = new[] { trader.desiredPos.x, trader.desiredPos.y },
                 moveMin = trader.MoveRange.min, moveMax = trader.MoveRange.max,
                 farEnoughToMove = trader.farEnoughToMove, didMove = trader.didMove
-            });
-            log.l($"SAVE-EXIT: trader placement res={Resource(trader)} pos=({position.x:F3},{position.y:F3}) range=({trader.MoveRange.min:F3},{trader.MoveRange.max:F3})");
+            };
+            if (HasInitializedInventory(trader)) {
+                placement.items = CaptureItems(trader);
+                placement.state = CaptureState(trader);
+                withInventory++;
+            }
+            document.traders.Add(placement);
+            log.l($"SAVE-EXIT: trader placement res={Resource(trader)} pos=({position.x:F3},{position.y:F3}) range=({trader.MoveRange.min:F3},{trader.MoveRange.max:F3}) items={(placement.items == null ? -1 : placement.items.Count)}");
         }
         foreach (var skip in skipped) log.warn($"SAVE-EXIT: trader placement skipped {skip.Key} count={skip.Value}");
-        log.l($"SAVE-EXIT: trader placements captured count={document.traders.Count} found={all.Length} inactiveIncluded={inactive} disabledIncluded={disabled} skippedDead={dead} skippedInvalid={skipped.Values.Sum() - dead} inventory=not-saved");
+        log.l($"SAVE-EXIT: trader placements captured count={document.traders.Count} found={all.Length} inactiveIncluded={inactive} disabledIncluded={disabled} skippedDead={dead} skippedInvalid={skipped.Values.Sum() - dead} withInventory={withInventory}");
+    }
+
+    internal static List<WorldTraderItem> CaptureItems(TraderScript trader) {
+        var result = new List<WorldTraderItem>();
+        if (trader == null || trader.items == null) return result;
+        foreach (var item in trader.items) {
+            if (item == null || string.IsNullOrWhiteSpace(item.id)) continue;
+            int pref = (int)item.preference;
+            if (pref < 0 || pref > 2) pref = (int)TraderScript.TraderItemPreference.Indifferent;
+            result.Add(new WorldTraderItem {
+                id = item.id,
+                bought = item.bought,
+                value = Mathf.Clamp(item.value, 0, 1000000),
+                preference = pref
+            });
+        }
+        return result;
+    }
+
+    internal static WorldTraderState CaptureState(TraderScript trader) {
+        var building = trader.GetComponent<BuildingEntity>();
+        float? health = null;
+        if (building != null) {
+            float hp = building.GetHealth();
+            if (Finite(hp) && hp > 200f) health = hp;
+        }
+        return new WorldTraderState {
+            startedConvo = trader.startedConvo,
+            reputation = Finite(trader.reputation) ? trader.reputation : 100f,
+            hostility = Finite(trader.hostility) ? trader.hostility : 0f,
+            hostileLineTime = Mathf.Clamp(trader.hostileLineTime, 0, 3),
+            haggleAmount = Finite(trader.haggleAmount) ? trader.haggleAmount : 0f,
+            freeDressing = trader.freeDressing,
+            freeAmount = Mathf.Clamp(trader.freeAmount, 0, 1024),
+            didHug = trader.didHug,
+            valueGiven = Mathf.Clamp(trader.valueGiven, 0, ushort.MaxValue),
+            totalValueGiven = Mathf.Clamp(trader.totalValueGiven, 0, ushort.MaxValue),
+            health = health
+        };
     }
 
     internal static void Begin(WorldGeneration world, object session) {
         if (!Util.GameIsFull() || !Net.IsServer) return;
-        generation++; watching = true; observedWorld = world; observedSession = session; observedLayer = world.biomeDepth;
+        generation++; watching = true; restoring = true; observedWorld = world; observedSession = session; observedLayer = world.biomeDepth;
         foreach (var trader in Traders()) Watch(trader, generation);
         Census("pre"); // generated positions, before our cleanup/repositioning
     }
@@ -95,7 +170,7 @@ internal static class TraderLoadRecovery {
                 } catch (Exception ex) { log.error($"LOAD: trader placement failed res={placement.resource}: {ex}"); }
             }
             // New traders must run native Start once, including inventory/tracker
-            // setup, before applying desiredPos/MoveRange (Start resets desiredPos).
+            // setup, before applying desiredPos/MoveRange and saved state (Start resets them).
             yield return null;
             if (!Current(world, session, token)) yield break;
             int positioned = 0;
@@ -106,7 +181,10 @@ internal static class TraderLoadRecovery {
                     var old = trader.transform.position;
                     trader.transform.position = Position(pair.placement);
                     ApplyMovement(trader, pair.placement);
-                    Watch(trader, token).pendingPlacement = pair.placement;
+                    ApplySavedState(trader, pair.placement);
+                    // Keep pendingPlacement for slept-before-Start traders so deferred Start
+                    // re-applies movement, inventory, and state instead of rolling fresh stock.
+                    Watch(trader, token).pendingPlacement = HasNativeStarted(trader) ? null : pair.placement;
                     positioned++;
                     positionedTraders.Add(trader);
                     // Sleeping traders retain their state without forced activation
@@ -120,16 +198,23 @@ internal static class TraderLoadRecovery {
                             TraderCommit.Publish(trader);
                         } catch (Exception ex) { log.error($"LOAD: trader positioned but immediate sync failed res={Resource(trader)}: {ex}"); }
                     }
-                    log.l($"LOAD: trader positioned res={Resource(trader)} from=({old.x:F3},{old.y:F3}) to=({trader.transform.position.x:F3},{trader.transform.position.y:F3}) active={trader.gameObject.activeInHierarchy} enabled={trader.enabled} inventory=generated-or-retained");
+                    string invLabel = pair.placement.items != null ? $"restored:{(trader.items == null ? 0 : trader.items.Count)}" : "generated-or-retained";
+                    log.l($"LOAD: trader positioned res={Resource(trader)} from=({old.x:F3},{old.y:F3}) to=({trader.transform.position.x:F3},{trader.transform.position.y:F3}) active={trader.gameObject.activeInHierarchy} enabled={trader.enabled} inventory={invLabel}");
                 } catch (Exception ex) { log.error($"LOAD: trader positioning failed res={pair.placement.resource}: {ex}"); }
             }
+            if (token == generation) restoring = false;
             log.l($"LOAD: traders positioned={positioned} spawned={spawned} keptExtra={pool.Count} saved={(placements == null ? -1 : placements.Count)}");
             PlacementCensus("0", placements, positionedTraders);
             Census("0");
             yield return new WaitForSecondsRealtime(3f);
             if (Current(world, session, token)) { PlacementCensus("3", placements, positionedTraders); Census("3"); }
             else log.warn("LOAD: census t=3 cancelled; world/session changed");
-        } finally { if (token == generation) watching = false; }
+        } finally {
+            if (token == generation) {
+                restoring = false;
+                watching = false;
+            }
+        }
     }
 
     internal static void Census(string time) {
@@ -163,8 +248,10 @@ internal static class TraderLoadRecovery {
         return watch;
     }
     // A slept-before-Start instance may initialize only when approached much
-    // later. Restore movement after native Start, without resetting its inventory.
+    // later. Restore movement, inventory, and trade state after native Start
+    // overwrites them with freshly generated values.
     internal static void AfterNativeStart(TraderScript trader) {
+        MarkNativeStarted(trader);
         if (!Util.GameIsFull() || !Net.IsServer) return;
         var watch = trader.GetComponent<TraderLoadWatch>();
         if (watch == null || watch.pendingPlacement == null) return;
@@ -172,13 +259,80 @@ internal static class TraderLoadRecovery {
         watch.pendingPlacement = null;
         if (!Current(observedWorld, observedSession, watch.token)) return;
         ApplyMovement(trader, placement);
-        log.l($"LOAD: trader movement restored after deferred Start res={Resource(trader)}");
+        ApplySavedState(trader, placement);
+        if (trader.gameObject.activeInHierarchy && trader.enabled) {
+            try {
+                var sync = NetObjectRegistry.Server_EnsureItemIsNetworkRegistered(trader.gameObject);
+                if (sync != null) {
+                    sync.WriteObjectIntoPacket();
+                    TraderCommit.Publish(trader);
+                }
+            } catch (Exception ex) { log.error($"LOAD: trader deferred Start sync failed res={Resource(trader)}: {ex}"); }
+        }
+        log.l($"LOAD: trader restored after deferred Start res={Resource(trader)} items={(placement.items == null ? -1 : (trader.items == null ? 0 : trader.items.Count))}");
     }
-    static void ApplyMovement(TraderScript trader, WorldTraderPlacement placement) {
+    internal static void ApplyMovement(TraderScript trader, WorldTraderPlacement placement) {
         trader.desiredPos = new Vector2(placement.desired[0], placement.desired[1]);
         trader.MoveRange = new RangeF(placement.moveMin, placement.moveMax);
         trader.farEnoughToMove = placement.farEnoughToMove;
         trader.didMove = placement.didMove;
+    }
+    internal static void ApplySavedState(TraderScript trader, WorldTraderPlacement placement) {
+        if (trader == null || placement == null) return;
+        if (placement.items != null) {
+            var restored = new List<TraderItem>(placement.items.Count);
+            foreach (var saved in placement.items) {
+                if (saved == null || string.IsNullOrWhiteSpace(saved.id)) continue;
+                if (Item.GetItem(saved.id) == null) {
+                    log.warn($"LOAD: skipped unknown trader item id={saved.id} res={Resource(trader)}");
+                    continue;
+                }
+                int pref = Mathf.Clamp(saved.preference, 0, 2);
+                restored.Add(new TraderItem {
+                    id = saved.id,
+                    bought = saved.bought,
+                    value = Mathf.Max(0, saved.value),
+                    preference = (TraderScript.TraderItemPreference)pref
+                });
+            }
+            if (trader.items == null) trader.items = restored;
+            else {
+                trader.items.Clear();
+                trader.items.AddRange(restored);
+            }
+            FlagsOf(trader).restoredInventory = true;
+        }
+        if (placement.state != null) {
+            var s = placement.state;
+            trader.startedConvo = s.startedConvo;
+            trader.reputation = s.reputation;
+            trader.hostility = s.hostility;
+            trader.hostileLineTime = s.hostileLineTime;
+            trader.haggleAmount = s.haggleAmount;
+            trader.freeDressing = s.freeDressing;
+            trader.freeAmount = s.freeAmount;
+            trader.didHug = s.didHug;
+            trader.valueGiven = s.valueGiven;
+            trader.totalValueGiven = s.totalValueGiven;
+            if (s.health.HasValue && Finite(s.health.Value) && s.health.Value > 200f &&
+                trader.TryGetComponent<BuildingEntity>(out var building)) {
+                building.SetHealth(s.health.Value, false);
+            }
+            if (trader.hostile) {
+                if (trader.TryGetComponent<BuildingEntity>(out var hostileBuild)) hostileBuild.cantHit = false;
+                if (trader.eyes != null && trader.eyeSprites != null && trader.eyeSprites.Length > 2)
+                    trader.eyes.sprite = trader.eyeSprites[2];
+                if (trader.head != null && trader.head.TryGetComponent<LookTarget>(out var lookTarget))
+                    lookTarget.scaredFace = true;
+                if (trader.hostileLineTime >= 3)
+                    trader.GetOrAddComponent<TraderMoodState>().threatApplied = true;
+                trader.sitTime = Time.time;
+            } else if (trader.startedConvo) {
+                if (trader.eyes != null && trader.eyeSprites != null && trader.eyeSprites.Length > 1)
+                    trader.eyes.sprite = trader.eyeSprites[1];
+                trader.sitTime = Time.time;
+            }
+        }
     }
     static TraderScript[] Traders() => Object.FindObjectsOfType<TraderScript>(true).Where(t => t != null && t.gameObject.scene.IsValid() && t.gameObject.scene.isLoaded).ToArray();
     static bool Usable(TraderScript trader) => Eligible(trader, out _);

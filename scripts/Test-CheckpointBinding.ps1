@@ -15,7 +15,7 @@ function Get-ProductionMethods($file, $class, [string[]]$names) {
 # Compile the shipping binding and CreateObject against a memory scene. No Unity process or saves.
 $binding = Get-ProductionMethods Compatibility/WorldSnapshotTransfer WorldSnapshotTransfer @(
     'Key','Track','Brief','WriteKey','TryAdopt','MarkNetworkInstance','FinishReplacement',
-    'RefreshForLateJoin','BlockClientObjects','ClientAbortingThisFrame')
+    'RefreshForLateJoin','Pack','BlockClientObjects','ClientAbortingThisFrame')
 $create = Get-ProductionMethods Net/ScavLiteEntitySystem SyncInfo @('CreateObject')
 $bind = Get-ProductionMethods Compatibility/EndingLabObjects EndingLabObjects @('Bind')
 $register = Get-ProductionMethods Fullgame/LayerBuildingStream LayerBuildingStream @('Register','IsSlimTurret')
@@ -150,9 +150,11 @@ class SyncInfo {
 public static class WorldSnapshotTransfer {
     static bool SnapshotMode = true, Applied = true, Applying, Failed, clientLoading, awaitingMode = false;
     static int nextKey = 60000, clientAbortFrame = -1;
+    const int MaxBytes = 32 * 1024 * 1024;
     static byte[][] published;
+    static bool failPreflight;
     static Dictionary<int,GameObject> clientObjects = new();
-    static void Preflight(byte[][] parts) {}
+    static void Preflight(byte[][] parts) { if (failPreflight) throw new InvalidDataException(); }
     static void Fail(string reason) { Failed = true; clientAbortFrame = Time.frameCount; }
     $binding
     $guard
@@ -213,6 +215,14 @@ public static class WorldSnapshotTransfer {
         WorldObjectSnapshot.scene.AddRange(new[]{diskRoot, runtime});
         RefreshForLateJoin();
         int first = row.checkpointKey.Value;
+        var lastGood = published;
+        failPreflight = true;
+        try { RefreshForLateJoin(); throw new Exception("preflight failure ignored"); }
+        catch (InvalidDataException) { }
+        failPreflight = false;
+        Check(ReferenceEquals(lastGood, published) && !Failed, "failed late join preserves published state");
+        try { Pack(new[] { new byte[MaxBytes] }); throw new Exception("oversized snapshot accepted"); }
+        catch (InvalidDataException) { }
         var fresh = new GameObject("fresh");
         WorldObjectSnapshot.scene.Add(fresh);
         RefreshForLateJoin();

@@ -81,6 +81,7 @@ internal static class FixItemTooltip
 		unchecked
 		{
 			int hash = 17;
+			hash = hash * 31 + (Locale.currentLangName?.GetHashCode() ?? 0);
 			hash = hash * 31 + (item.favourited ? 1 : 0);
 #if FULLGAME
             hash = hash * 31 + (item.label == null ? 0 : item.label.GetHashCode());
@@ -117,7 +118,11 @@ internal static class FixItemTooltip
 				hash = hash * 31 + Mathf.RoundToInt(box.maxWeight * 100f);
 			}
 			if (item.TryGetComponent(out AmmoScript ammo))
+			{
 				hash = hash * 31 + ammo.rounds;
+				hash = hash * 31 + ammo.maxRounds;
+				hash = hash * 31 + (int)ammo.itemType;
+			}
 			if (item.TryGetComponent(out BoughtItem bought))
 				hash = hash * 31 + Mathf.RoundToInt(bought.time);
 			if (expand && item.Stats != null && item.Stats.rotSpeed > 0f)

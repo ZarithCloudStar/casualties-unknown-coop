@@ -282,7 +282,7 @@ internal static class LoadReconnect {
         wait.HadWorld = Util.IsInWorld();
         if (wait.HadWorld) {
             LoadReconnectLoading.CacheWorldLoading();
-            previousTimeScale = Time.timeScale;
+            previousTimeScale ??= Time.timeScale;
             Time.timeScale = 0f;
         }
         UIMainMenu.SetOpen(false);
@@ -480,8 +480,14 @@ internal static class LoadReconnect {
             return;
         }
         if (wait.Dialing && !HoldClientSimulation && wait.DeferredLes.Count != 0) {
-            foreach (var data in wait.DeferredLes)
-                ScavEntityTypesMap.ReceiveLesBytes(data);
+            var token = wait.Token;
+            for (int i = 0; i < wait.DeferredLes.Count; i++) {
+                ScavEntityTypesMap.ReceiveLesBytes(wait.DeferredLes[i]);
+                // A disconnect can clear this list, or a retry can reuse the wait.
+                // Leave the next attempt's queue and dial schedule alone.
+                if (client != wait || wait.Token != token || !wait.Dialing ||
+                    wait.Failure != LoadReconnectFailure.None) return;
+            }
             wait.DeferredLes.Clear();
             wait.DeferredBytes = 0;
         }
@@ -575,10 +581,13 @@ internal static class LoadReconnect {
         bool lobbyRecovery = client.LobbyRecovery;
         client.Failed = true;
         client.Dialing = client.Ready = false;
+        client.DeferredLes.Clear();
+        client.DeferredBytes = 0;
         client.Failure = LoadReconnectFailure.None;
         client.FailureDetail = null;
         DisconnectPeer();
         ReleaseFreeze();
+        ServerMain.ClearTogetherSleepTimeScale();
         LoadReconnectLoading.Hide();
         try { ReturnToMenu(); }
         catch (Exception ex) {

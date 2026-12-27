@@ -34,7 +34,6 @@ internal static class FixInvSync
 
 	private static MethodInfo _apply;
 	private static MethodInfo _force;
-	private static FieldInfo _hasContainer;
 	private static bool _ticking;
 
 	// this file's counters on the 10s report.
@@ -142,6 +141,11 @@ internal static class FixInvSync
 		return Util.IsWorldGenerated();
 	}
 
+	internal static bool RetryBlocked(SyncInfo info) =>
+		info.ThrowPredictionActive() || MoveCommit.StaleDropSeat(info) ||
+		MoveCommit.Held(info.syncId) || MoveCommit.StaleContainer(info) ||
+		ItemSync.HoldContainerReseat(info);
+
 	// Clients wait for the world and the parent to arrive.
 	internal static void Tick()
 	{
@@ -199,9 +203,7 @@ internal static class FixInvSync
 					Done.Add(pair.Key);
 					continue;
 				}
-				if (info.ThrowPredictionActive() || MoveCommit.StaleDropSeat(info) ||
-					MoveCommit.Held(info.syncId) || MoveCommit.StaleContainer(info) ||
-					ItemSync.HoldContainerReseat(info) || TargetMissing(info))
+				if (RetryBlocked(info) || TargetMissing(info))
 					continue;
 				try
 				{
@@ -306,18 +308,6 @@ internal static class FixInvSync
 		if (Pending.ContainsKey(id) || Pending.Count > 4000)
 			return;
 		Pending[id] = new Wait { Info = __instance };
-	}
-
-	// prefix on SafeUnloadItem. false skips it when the info names no container. that call returns before it moves anything, but it still allocates.
-	internal static bool SkipLoose(object ici)
-	{
-		// In singleplayer always run stock SafeUnloadItem; the multiplayer
-		// "loose item" shortcut can leave a worn container unloaded.
-		if (!Net.IsRunning)
-			return false;
-		if (ici == null || HasContainer(ici))
-			return true;
-		return false;
 	}
 
 	// client retry. data >= 100 is a body slot or worn limb. data 1 is a bag.
@@ -485,11 +475,4 @@ internal static class FixInvSync
 		}
 	}
 
-	// ItemsContainerInfo.has_container. false means the unload names nothing.
-	static bool HasContainer(object ici)
-	{
-		if (_hasContainer == null)
-			_hasContainer = ici.GetType().GetField("has_container", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-		return _hasContainer != null && _hasContainer.GetValue(ici) is bool on && on;
-	}
 }

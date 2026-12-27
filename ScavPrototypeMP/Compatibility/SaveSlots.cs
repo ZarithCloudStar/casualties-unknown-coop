@@ -359,7 +359,7 @@ internal static class SaveSlots {
         var buffer = new byte[8192];
         int count;
         while ((count = gzip.Read(buffer, 0, buffer.Length)) != 0) {
-            if (output.Length + count > 128 * 1024 * 1024) throw new InvalidDataException("快照超过大小限制。");
+            if (output.Length + count > WorldSnapshotTransfer.MaxBytes) throw new InvalidDataException("快照超过大小限制。");
             output.Write(buffer, 0, count);
         }
         return Newtonsoft.Json.JsonConvert.DeserializeObject<WorldObjectDocument>(System.Text.Encoding.UTF8.GetString(output.ToArray()),

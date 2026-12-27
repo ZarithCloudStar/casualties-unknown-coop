@@ -3,6 +3,7 @@ using CasualtiesTogetherUtils;
 using HarmonyLib;
 using KrokV5Optimization;
 using Steamworks;
+using Version = System.Version;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -181,17 +182,23 @@ return IsOpen() && current_tab == menutab_settings;
 }
 
 
-internal const string CoreLibPluginGuid = CuCoreRuntime.PluginGuid;
-internal const string CoreLibMissingLabel = "CUCoreLib not found";
+static readonly Version MinimumCoreLibVersion = new Version(1, 2);
 
-internal static bool CoreLibLoaded {
-get {
-try {
-return BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(CoreLibPluginGuid);
-} catch {
-return false;
+internal static bool CoreLibOK => CanOpenMpMenu(CoreLibVersion);
+
+static Version CoreLibVersion {
+    get {
+        return BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(CuCoreRuntime.PluginGuid, out var info)
+            ? info?.Metadata?.Version : null;
+    }
 }
-}
+
+internal static bool CanOpenMpMenu(Version version) {
+#if RELEASE
+    return version != null && version >= MinimumCoreLibVersion;
+#else
+    return version != null;
+#endif
 }
 
 internal static void ApplyMpMenuButton(bool open) {
@@ -201,16 +208,17 @@ return;
 
 TextMeshProUGUI label = UIManager.MP_MENU_BUTTON.GetComponentInChildren<TextMeshProUGUI>();
 Button button = UIManager.MP_MENU_BUTTON.GetComponent<Button>();
-if (!CoreLibLoaded) {
+var version = CoreLibVersion;
+if (version == null || version < MinimumCoreLibVersion) {
 if (label != null) {
-label.text = CoreLibMissingLabel;
+label.text = Lang.Get(version == null ? "cclmissing" : "ccloutdated");
 }
 if (button != null) {
 // disabledColor on the cloned Cancel button can be fully clear, which hides the label
 ColorBlock colors = button.colors;
 colors.disabledColor = colors.normalColor;
 button.colors = colors;
-button.interactable = false;
+button.interactable = CanOpenMpMenu(version);
 }
 return;
 }
@@ -232,7 +240,7 @@ SetOpen(true);
 }
 #endif
 public static void SetOpen(bool open_or_nah) {
-if (open_or_nah && !CoreLibLoaded) {
+if (open_or_nah && !CoreLibOK) {
 ApplyMpMenuButton(false);
 return;
 }
@@ -323,14 +331,11 @@ GUI.DrawTexture(rect, CoopModAssets.cross.texture, ScaleMode.StretchToFill, true
 
 }
 if (Voicechat.VCRULE_enabled && plr.vc_output != null && CoopModAssets.voicechaticon != null) {
-var voicechat_transp_color = plr.vc_output.CalculateVoiceChatIconColor(out var realcurvcvol);
-if (realcurvcvol > 0 || (plr.IsLocal && Voicechat.IS_RECORDING)) {
-
-GUI.color = voicechat_transp_color;
-
-GUILayout.Label(CoopModAssets.voicechaticon.texture, GUILayout.Width(textsize.y), GUILayout.Height(textsize.y));
-
-GUI.color = Color.white;
+if (plr.vc_output.TryGetVoiceIcon(false, out var voiceIcon, out var voiceColor)) {
+var previousColor = GUI.color;
+GUI.color = voiceColor;
+GUILayout.Label(voiceIcon.texture, GUILayout.Width(textsize.y), GUILayout.Height(textsize.y));
+GUI.color = previousColor;
 } else {
 GUILayout.Space(textsize.y);
 }

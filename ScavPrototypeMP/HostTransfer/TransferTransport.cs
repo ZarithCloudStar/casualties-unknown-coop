@@ -22,7 +22,12 @@ internal static class TransferTransport {
             throw new IOException("Checkpoint connection unavailable.");
         // Native sends otherwise drop a reliable packet when Steam's bounded
         // send queue fills. Leave room for normal lobby/control traffic.
-        return (long)status.m_cbPendingReliable + status.m_cbSentUnackedReliable + connection.reliableBytes < 256 * 1024;
+        long pending = (long)status.m_cbPendingReliable + status.m_cbSentUnackedReliable + connection.reliableBytes;
+#if FULLGAME
+        return !connection.receiveClosed && BulkSendWindow.HasRoom(connection.reliableSends.Count, pending);
+#else
+        return pending < 256 * 1024;
+#endif
     }
 
     internal static void SendCheckpoint(ulong recipient, ReadOnlySpan<byte> data) {
@@ -64,7 +69,7 @@ internal static class TransferTransport {
 #if FULLGAME
             if (includesSave) PlayerCheckpoint.ResetSaveCaches();
 #endif
-            if (Net.CurrentServerInfo != null) Net.MyServerInfo = Net.CurrentServerInfo;
+            if (Net.CurrentServerInfo != null) Net.MyServerInfo = Net.CurrentServerInfo.CopyForHost();
             // Keep the live lobby rules on host transfer as well. mp_rules.json
             // no longer carries RULES, and old values must not override the UI.
             WorldMP.ApplyRunSettings(in runSettings);

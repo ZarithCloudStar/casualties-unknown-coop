@@ -1,4 +1,5 @@
 
+using BepInEx.Configuration;
 using HarmonyLib;
 using Together;
 using CasualtiesTogetherUtils;
@@ -669,18 +670,54 @@ SetSamplerate(Voicechat.DEFAULT_SAMPLE_RATE);
 public ScavPlayer plr { get; private set; }
 public NetBody npc => plr.netBody;
 
-public Color CalculateVoiceChatIconColor() {
-return CalculateVoiceChatIconColor(out var idk);
+// Keep icon configuration independent of audio initialization and the voice packet path.
+static class IconOptions {
+    internal static readonly ConfigEntry<bool> ScaleCustom = Plugin.main.Config.Bind(
+        "ClientFeatures", "StatusIconVoiceScaleCustom", true, "Scale voice icons by the player's individual volume.");
+    internal static readonly ConfigEntry<float> Overdrive = Plugin.main.Config.Bind(
+        "ClientFeatures", "StatusIconVoiceShowOverdrive", float.PositiveInfinity,
+        "Show the overdrive icon above this peak level. Set to 1 for full scale, Infinity to disable.");
+    internal static readonly ConfigEntry<bool> OverheadDynamic = Plugin.main.Config.Bind(
+        "ClientFeatures", "StatusIconVoiceDynamic", true, "Show volume levels above characters.");
+    internal static readonly ConfigEntry<bool> MenuDynamic = Plugin.main.Config.Bind(
+        "ClientFeatures", "MenuIconVoiceDynamic", false, "Show volume levels in the player list.");
 }
-public Color CalculateVoiceChatIconColor(out float realcurvol) {
-realcurvol = 0f;
-if (plr.IsLocal) {
-realcurvol = Voicechat.my_output_volume;
-} else {
-realcurvol = cur_volume_output;
-}
-var c = (Color)plr.playerColor;
-return new Color(c.r, c.g, c.b, Mathf.Clamp01(realcurvol + 0.3f));
+
+internal bool TryGetVoiceIcon(bool overhead, out Sprite sprite, out Color color) {
+    sprite = null;
+    color = default;
+    if (plr == null || !Voicechat.VCRULE_enabled) return false;
+    bool local = plr.IsLocal;
+    if (overhead && (local ? Voicechat.icon_overhead_hide_self : Voicechat.icon_overhead_hide_others))
+        return false;
+
+    float volume;
+    if (local) {
+        if (!Voicechat.IS_RECORDING || Voicechat.IsMicModeDisabled() ||
+            (overhead && Voicechat.ENABLE_LOCAL_LOOPBACK)) return false;
+        // Use the sender's silence timer. Do not sample the microphone or advance the timer here.
+        if (Voicechat.IsMicModeAlwaysOn() &&
+            Voicechat.AlwaysOn_TimeBelowTreshold > Voicechat.MINIMUM_VOLUME_TRESHOLD_TIME) return false;
+        volume = Voicechat.my_output_volume;
+    } else {
+        if (!(cur_volume_output > 0) || Voicechat.my_listener_volume <= 0) return false;
+        volume = cur_volume_output * (IconOptions.ScaleCustom.Value ? custom_volume_set : 1f);
+        if (!(volume > 0)) return false;
+    }
+
+    var c = (Color)plr.playerColor;
+    color = new Color(c.r, c.g, c.b, Mathf.Clamp01(volume + 0.3f));
+    bool dynamicIcon = overhead ? IconOptions.OverheadDynamic.Value : IconOptions.MenuDynamic.Value;
+    if (volume > IconOptions.Overdrive.Value) {
+        sprite = CoopModAssets.voiceLevels[4];
+    } else if (dynamicIcon) {
+        int level = volume switch { > .60f => 3, > .25f => 2, > .10f => 1, _ => 0 };
+        sprite = CoopModAssets.voiceLevels[level];
+    } else if (overhead) {
+        sprite = CoopModAssets.voiceLevels[3];
+    }
+    if (sprite == null) sprite = CoopModAssets.voicechaticon;
+    return sprite != null;
 }
 
 void LateUpdate() {
@@ -839,10 +876,15 @@ public static string current_microphone { get; protected set; }
 public static float bg_music_attenuation = 1;
 [SettingDeclarerThingyFloat(0, 2, "setting_mp3vol")]
 public static float mp3_listener_volume = 1.0f;
-[SettingDeclarerThingyFloat(0, 2, "setting_vclistenvol")]
+[SettingDeclarerThingyFloat(0, 5, "setting_vclistenvol")]
 public static float my_listener_volume = 1.0f;
-[SettingDeclarerThingyFloat(0, 2, "setting_micvol")]
+[SettingDeclarerThingyFloat(0, 5, "setting_micvol")]
 public static float my_volume = 1.0f; // is controlled from OnGUI in the main component
+[SettingDeclarerThingyBool("setting_ui_showvoicechatoverhead")]
+public static bool icon_overhead_hide_others = false;
+[SettingDeclarerThingyBool("setting_ui_showvoicechatoverheadself")]
+public static bool icon_overhead_hide_self = true;
+
 [SettingDeclarerThingyChoice("setting_micmode", new string[] {
 "setting_micmode_choice_off",
 "setting_micmode_choice_ptt",

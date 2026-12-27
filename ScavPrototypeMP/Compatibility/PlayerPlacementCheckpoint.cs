@@ -68,10 +68,15 @@ internal static class PlayerPlacementCheckpoint {
     internal static bool HasAppliedPose(ScavPlayer player) =>
         applied.TryGetValue(player, out var body) && ReferenceEquals(body, player.body);
 
+    internal static bool TryGetPose(string id, out Pose pose) {
+        pose = null;
+        return Net.IsServer && id != null && world != null && ReferenceEquals(session, Net.ServerEntityManager) &&
+            ReferenceEquals(world, WorldGeneration.world) && generation == WorldSnapshotTransfer.Token &&
+            saved.TryGetValue(id, out pose) && pose.layer == world.biomeDepth;
+    }
+
     internal static bool TryApply(ScavPlayer p, bool force = false) {
-        if (!Net.IsServer || p == null || p.body == null || !ReferenceEquals(session, Net.ServerEntityManager) ||
-            !ReferenceEquals(world, WorldGeneration.world) || generation != WorldSnapshotTransfer.Token ||
-            !saved.TryGetValue(p.GetPersistentId(), out var pose) || pose.layer != world.biomeDepth) return false;
+        if (!Net.IsServer || p == null || p.body == null || !TryGetPose(p.GetPersistentId(), out var pose)) return false;
         if (!force && applied.TryGetValue(p, out var body) && ReferenceEquals(body, p.body)) return true;
         // Place a standing body root. A preceding inventory restore can leave
         // it ragdolled; later ResetEntropy/Stand otherwise moves the root by

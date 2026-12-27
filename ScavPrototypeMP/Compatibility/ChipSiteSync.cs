@@ -138,6 +138,6 @@ internal sealed class ChipSiteSync : CasualtiesTogetherSingleton {
 #if FULLGAME
 [HarmonyPatch(typeof(PlayerCamera), nameof(PlayerCamera.SetChipIndicatorPos))]
 static class PlayerCamera_SetChipIndicatorPos_MultiplayerPatch {
-    static bool Prefix() => !Net.IsClient;
+    static bool Prefix() => !Net.IsRunning || !Net.IsClient;
 }
 #endif

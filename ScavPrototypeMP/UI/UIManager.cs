@@ -479,7 +479,7 @@ button2.onClick.AddListener(() => {
 #if FULLGAME
 if (LoadReconnectLoading.BlocksInput) return;
 #endif
-if (!UIMainMenu.CoreLibLoaded) {
+if (!UIMainMenu.CoreLibOK) {
 UIMainMenu.ApplyMpMenuButton(false);
 return;
 }
@@ -494,9 +494,7 @@ if (runSettingsMenu != null) {
 runSettingsMenu.SetActive(false);
 }
 });
-if (!UIMainMenu.CoreLibLoaded) {
-UIMainMenu.ApplyMpMenuButton(false);
-}
+UIMainMenu.ApplyMpMenuButton(UIMainMenu.mainmenu_open);
 
 log.l("MP menu button created");
 

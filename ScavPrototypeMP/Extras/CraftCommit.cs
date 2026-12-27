@@ -36,6 +36,7 @@ public static class CraftCommit {
     static uint _stepAttempt;
     static CraftStep _stepResult;
     const float ResendSeconds = 2f;
+    const float ReceiptTimeout = 12f;
     const float TombstoneSeconds = 2f;
     const int Remember = 64;
     const int GateTicks = 240;
@@ -58,6 +59,8 @@ public static class CraftCommit {
         public ushort[] ids;
         public List<Claim> claims;
         public float sentAt;
+        public float deadline;
+        public bool timedOut;
     }
 
     struct Saved {
@@ -101,6 +104,7 @@ public static class CraftCommit {
 
     sealed class PlayerCrafts {
         public uint session;
+        public uint latest;
         public readonly Dictionary<uint, Receipt> receipts = new Dictionary<uint, Receipt>();
         public readonly Queue<uint> order = new Queue<uint>();
     }
@@ -157,11 +161,25 @@ public static class CraftCommit {
 
         if (!Net.IsServer) {
             float now = Time.realtimeSinceStartup;
+            bool notify = false;
             foreach (var pair in Attempts) {
                 Attempt attempt = pair.Value;
-                if (now - attempt.sentAt >= ResendSeconds)
+                if (attempt.timedOut)
+                    continue;
+                // A missing receipt is an unknown outcome. Keep the claims for a late
+                // reply or session teardown. Never resend past an older host's cache.
+                if (now >= attempt.deadline || unchecked(_next - attempt.id) > Remember) {
+                    attempt.timedOut = true;
+                    notify = true;
+                    if (_stepOpen && _stepAttempt == attempt.id) {
+                        _stepDone = true;
+                        _stepResult = new CraftStep { Reason = CraftReason.StillSyncing };
+                    }
+                } else if (now - attempt.sentAt >= ResendSeconds)
                     SendAttempt(attempt);
             }
+            if (notify)
+                Util.DoAlert("Craft unconfirmed. Ingredients reserved until reply or disconnect.");
         }
         ExpireTombstones();
         ExpireGates();
@@ -282,11 +300,11 @@ public static class CraftCommit {
             return new CraftStep { Pending = false, Accepted = receipt.accepted, Reason = receipt.reason };
         }
 
-        SendAttempt(attempt);
-        cam.RefreshRecipeList();
         _stepOpen = true;
         _stepDone = false;
         _stepAttempt = id;
+        SendAttempt(attempt);
+        cam.RefreshRecipeList();
         return new CraftStep { Pending = true, Accepted = false, Reason = CraftReason.Ok };
     }
 
@@ -296,11 +314,17 @@ public static class CraftCommit {
         if (!ScavPlayer.TryGetPlayerAndNetBodyFromClientId(clientId, out ScavPlayer plr, out NetBody pb) || plr == null || pb == null)
             return;
 
-        PlayerCrafts crafts = CraftsFor(clientId, session);
+        PlayerCrafts crafts = CraftsFor(plr.playerId, session);
         if (crafts.receipts.TryGetValue(attempt, out Receipt cached)) {
             SendReceipt(plr.playerId, cached);
             return;
         }
+        // First submissions are ReliableOrdered. Reserve before any side effects,
+        // even if Commit throws before it can store a receipt. Never invent a denial
+        // for a result that has fallen out of the cache.
+        if (attempt == 0 || (crafts.latest != 0 && unchecked((int)(attempt - crafts.latest)) <= 0))
+            return;
+        crafts.latest = attempt;
 
         if (plr.body == null || !plr.body.conscious) {
             DenyAndSend(plr, pb, crafts, session, attempt, null, CraftReason.Unconscious, ids);
@@ -319,7 +343,7 @@ public static class CraftCommit {
     internal static void OnReceipt(NetDataReader reader) {
         Receipt receipt = ReadReceipt(reader);
         bool mine = receipt.session == _session;
-        if (mine && !Seen.Add(receipt.attempt))
+        if (mine && (!Attempts.ContainsKey(receipt.attempt) || !Seen.Add(receipt.attempt)))
             return;
         if (mine) {
             SeenOrder.Enqueue(receipt.attempt);
@@ -345,8 +369,6 @@ public static class CraftCommit {
         }
         if (!receipt.accepted)
             Util.DoAlert(ReasonText(receipt.reason));
-        else
-            NoteMade(receipt);
         RefreshIfOpen();
     }
 
@@ -838,6 +860,7 @@ public static class CraftCommit {
     }
 
     static void Hold(Attempt attempt) {
+        attempt.deadline = attempt.sentAt + ReceiptTimeout;
         Attempts[attempt.id] = attempt;
         for (int i = 0; i < attempt.claims.Count; i++)
             Fold(attempt.claims[i], 1f);
@@ -1233,6 +1256,7 @@ public static class CraftCommit {
         }
         if (crafts.session != session) {
             crafts.session = session;
+            crafts.latest = 0;
             crafts.receipts.Clear();
             crafts.order.Clear();
         }
@@ -1481,7 +1505,7 @@ public static class CraftCommit {
             Gates.Remove(_drop[i]);
     }
 
-    static void ClearAll() {
+    internal static void ClearAll() {
         _session = 0;
         _next = 1;
         _stepOpen = false;

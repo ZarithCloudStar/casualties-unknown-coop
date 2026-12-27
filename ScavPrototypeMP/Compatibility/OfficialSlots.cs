@@ -64,6 +64,7 @@ internal sealed class SaveSlotStore {
         LegacyRoot = root;
         State = EnsureFolder(root, ".coop4");
         Root = EnsureFolder(EnsureFolder(root, "mp_save"), "coop4");
+        using (Gate()) Recover();
         new LegacyMigration(this, null).SeparateRootSaves();
     }
     internal static string EnsureFolder(string parent, string name) {
@@ -86,15 +87,16 @@ internal sealed class SaveSlotStore {
         Regular(file);
         using var input = File.OpenRead(file);
         using var zip = new GZipStream(input, CompressionMode.Decompress);
-        using var reader = new StreamReader(zip, Encoding.ASCII);
-        var buffer = new char[8192];
-        var json = new StringBuilder();
+        using var data = new MemoryStream();
+        var buffer = new byte[8192];
         int read;
-        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0) {
-            if (json.Length + read > 64 * 1024 * 1024) throw new InvalidDataException("角色存档过大 " + file);
-            json.Append(buffer, 0, read);
+        while ((read = zip.Read(buffer, 0, buffer.Length)) > 0) {
+            if (data.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("角色存档过大 " + file);
+            data.Write(buffer, 0, read);
         }
-        var j = JObject.Parse(json.ToString());
+        data.Position = 0;
+        using var reader = new StreamReader(data, Encoding.ASCII);
+        var j = JObject.Parse(reader.ReadToEnd());
         void Require(string key, JTokenType type) {
             if (j[key] == null) throw new InvalidDataException($"{file} / {key} 缺失");
             if (j[key].Type != type)
@@ -131,8 +133,13 @@ internal sealed class SaveSlotStore {
             if (Hash(file) != Hash(target)) throw new IOException("备份校验失败 " + file);
         }
         foreach (var dir in Directory.GetDirectories(src))
-            if (!string.Equals(GetFileName(dir), excludeDirectory, StringComparison.OrdinalIgnoreCase) && (!payload || Player(dir)))
+            if (!string.Equals(GetFileName(dir), excludeDirectory, StringComparison.OrdinalIgnoreCase) && (!payload || Player(dir))) {
+                Regular(dir);
+                // Old failed first saves left empty player folders. Only skip
+                // genuinely empty folders, never a damaged checkpoint.
+                if (payload && !Directory.EnumerateFileSystemEntries(dir).Any()) continue;
                 Copy(dir, Combine(dst, GetFileName(dir)));
+            }
     }
     internal static void Json(string path, object value) {
         using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
@@ -211,72 +218,220 @@ internal sealed class SaveSlotStore {
     internal int Next => Ids.DefaultIfEmpty().Max() + 1;
     internal SlotHead Read(int slot) => Heads.SingleOrDefault(h => h.slot == slot);
     internal string Data(int slot) => ChangeExtension(Combine(Root, Read(slot).destination), ".coop");
+    FileStream Gate() => new FileStream(Combine(State, "migration.lock"), FileMode.OpenOrCreate,
+        FileAccess.Write, FileShare.None);
+
+    string Journal => Combine(State, "publication.json");
+    string OldWorking => Combine(State, "session.previous");
+    sealed class Publication {
+        public string id, previous, digest;
+        public int slot;
+        public bool undo;
+    }
+
+    static void FlushFile(string path) {
+        Regular(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+        stream.Flush(true);
+    }
+
+    // Include every attachment, not just the anchor. Recovery cannot rely on
+    // a live Unity world to revalidate terrain and player state after restart.
+    static string Digest(string folder, bool flush) {
+        var entries = new List<string>();
+        void Visit(string dir) {
+            Regular(dir);
+            foreach (var file in Directory.GetFiles(dir)) {
+                Regular(file);
+                if (flush) FlushFile(file);
+                entries.Add(file.Substring(folder.Length) + ":" + Hash(file));
+            }
+            foreach (var sub in Directory.GetDirectories(dir)) Visit(sub);
+        }
+        Visit(folder);
+        entries.Sort(StringComparer.Ordinal);
+        using var sha = SHA256.Create();
+        return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(string.Join("\n", entries))));
+    }
+
+    void Begin(Publication op) {
+        string temp = Journal + "." + Guid.NewGuid().ToString("N");
+        Json(temp, op);
+        File.Move(temp, Journal);
+    }
+
+    void Recover() {
+        if (!Directory.Exists(Working) && Directory.Exists(OldWorking)) {
+            Regular(OldWorking);
+            Directory.Move(OldWorking, Working);
+        }
+        if (!File.Exists(Journal)) {
+            // A pre-journal build could die between archiving the old side
+            // and installing its replacement. Only consider a matching
+            // sealed stage with its still-pending anchor, never a lone backup.
+            foreach (string temp in Directory.GetFiles(State, "coop4-*.tmp")) {
+                string stagePath = ChangeExtension(temp, null);
+                string backup = stagePath + ".previous";
+                if (!Directory.Exists(backup) || !Directory.Exists(stagePath)) continue;
+                string manifest = Combine(backup, "manifest.json");
+                Regular(backup);
+                Regular(manifest);
+                var old = JsonConvert.DeserializeObject<SlotHead>(File.ReadAllText(manifest));
+                var name = old?.destination;
+                if (name == null || GetFileName(name) != name || !name.StartsWith("coop4-", StringComparison.Ordinal)
+                    || !name.EndsWith(".sv", StringComparison.Ordinal) || old.slot <= 0 || Read(old.slot) != null) continue;
+                string id = GetFileName(stagePath);
+                if (!Guid.TryParseExact(id.Substring(6), "N", out _)) continue;
+                Check(Combine(backup, "host_save.sv"));
+                var recovery = new Publication { id = id, slot = old.slot, previous = name, undo = true };
+                Begin(recovery);
+                Rollback(recovery);
+            }
+            return;
+        }
+        Regular(Journal);
+        var op = JsonConvert.DeserializeObject<Publication>(File.ReadAllText(Journal));
+        if (op?.id == null || !op.id.StartsWith("coop4-", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(op.id.Substring(6), "N", out _) || op.slot <= 0 ||
+            (op.previous != null && (GetFileName(op.previous) != op.previous ||
+                !op.previous.StartsWith("coop4-", StringComparison.Ordinal) || !op.previous.EndsWith(".sv", StringComparison.Ordinal))))
+            throw new InvalidDataException("Invalid slot publication journal.");
+
+        string stage = Combine(State, op.id), side = Combine(Root, op.id + ".coop");
+        string anchor = ChangeExtension(side, ".sv");
+        // A first save has no older generation to restore. Finish its sealed stage.
+        if (!op.undo && op.previous == null && !Directory.Exists(side) && Directory.Exists(stage)
+            && Digest(stage, false) == op.digest) Directory.Move(stage, side);
+        if (!op.undo && Directory.Exists(side) && Digest(side, false) == op.digest &&
+            ReadHead(side)?.slot == op.slot) {
+            RestoreAnchor(side);
+            if (Hash(anchor) == Hash(Combine(side, "host_save.sv"))) {
+                File.Delete(Journal);
+                return;
+            }
+        }
+        Rollback(op);
+    }
+
+    void Rollback(Publication op) {
+        string stage = Combine(State, op.id), side = Combine(Root, op.id + ".coop");
+        string anchor = ChangeExtension(side, ".sv"), archived = stage + ".previous";
+        // Keep the new files out of enumeration, including on an interrupted undo.
+        if (File.Exists(anchor)) File.Move(anchor, stage + ".withdrawn.sv");
+        if (Directory.Exists(side)) Directory.Move(side, stage);
+        if (op.previous != null) {
+            string old = Combine(Root, op.previous);
+            string data = ChangeExtension(old, ".coop");
+            if (Directory.Exists(archived)) Directory.Move(archived, data);
+            if (File.Exists(archived + ".sv")) File.Move(archived + ".sv", old);
+            if (ReadHead(data)?.slot != op.slot) throw new IOException("Previous slot unavailable.");
+            RestoreAnchor(data);
+        }
+        File.Delete(Journal);
+    }
+
     internal void ResetWorking() {
+        using var gate = Gate();
+        Recover();
         if (Directory.Exists(Working)) { Regular(Working); Directory.Delete(Working, true); }
         Directory.CreateDirectory(Working);
     }
-    internal void Restore(int slot) {
-        string side = Data(slot), target = ChangeExtension(side, ".sv");
+    void RestoreAnchor(string side) {
+        string target = ChangeExtension(side, ".sv");
         if (File.Exists(target)) return;
         string temp = Combine(State, Guid.NewGuid().ToString("N"));
         try {
-            File.Copy(Combine(side, "host_save.sv"), temp);
+            string backup = Combine(side, "host_save.sv");
+            Regular(backup);
+            File.Copy(backup, temp);
             Check(temp);
+            FlushFile(temp);
             File.Move(temp, target);
         } finally { File.Delete(temp); }
     }
+    internal void Restore(int slot) {
+        using var gate = Gate();
+        Recover();
+        RestoreAnchor(Data(slot));
+    }
     internal void PrepareLoad(int slot, Action<string> validate) {
+        using var gate = Gate();
+        Recover();
         string side = Data(slot);
         Check(Combine(side, "save.sv"));
         foreach (string dir in Directory.GetDirectories(side).Where(Player)) {
             Regular(dir);
+            if (!Directory.EnumerateFileSystemEntries(dir).Any() &&
+                !(ReadHead(side)?.players?.Contains(GetFileName(dir)) ?? false)) continue;
             Check(Combine(dir,"save.sv"));
         }
         validate(side);
-        Restore(slot);
-        ResetWorking();
-        Copy(side, Working, true);
-        validate(Working);
+        RestoreAnchor(side);
+        string next = Combine(State, "load-" + Guid.NewGuid().ToString("N"));
+        try {
+            Copy(side, next, true);
+            validate(next);
+            if (Directory.Exists(OldWorking)) { Regular(OldWorking); Directory.Delete(OldWorking, true); }
+            if (Directory.Exists(Working)) { Regular(Working); Directory.Move(Working, OldWorking); }
+            try { Directory.Move(next, Working); }
+            catch { Recover(); throw; }
+        } finally {
+            if (Directory.Exists(next)) Directory.Delete(next, true);
+        }
     }
+
     internal Action PublishTransfer(int slot, SlotMeta meta, string source, Action<string> validate) =>
         Publish(slot, meta, source, validate);
 
     internal Action Publish(int slot, SlotMeta meta, string source, Action<string> write) {
+        using var gate = Gate();
+        Recover();
+        if (slot <= 0) throw new ArgumentOutOfRangeException(nameof(slot));
         string id = "coop4-" + Guid.NewGuid().ToString("N");
         string stage = Combine(State, id);
         string side = Combine(Root, id + ".coop"), anchor = ChangeExtension(side, ".sv");
         var old = Read(slot);
-        string previous = old == null ? null : Combine(Root, old.destination);
-        string archived = Combine(State, id + ".previous");
+        var op = new Publication { id = id, slot = slot, previous = old?.destination };
+        string archived = stage + ".previous";
         Directory.CreateDirectory(stage);
-        bool moved = false, published = false;
-        void Undo() {
-            if (published) File.Delete(anchor);
-            if (moved) Directory.Move(side, stage);
-            if (Directory.Exists(archived)) Directory.Move(archived, ChangeExtension(previous, ".coop"));
-            if (File.Exists(archived + ".sv")) File.Move(archived + ".sv", previous);
-        }
         try {
             if (Directory.Exists(source)) Copy(source, stage, true);
             write(stage);
             Seal(stage, new SlotHead { slot = slot, meta = meta, source = "Coop", player = meta.hostName, destination = id + ".sv" }, _ => {});
             File.Copy(Combine(stage, "host_save.sv"), stage + ".tmp");
             Check(stage + ".tmp");
-            if (previous != null) {
-                if (File.Exists(previous) && Hash(previous) == Hash(Combine(Data(slot),"host_save.sv")))
-                    File.Move(previous, archived + ".sv");
-                Directory.Move(Data(slot), archived);
+            FlushFile(stage + ".tmp");
+            op.digest = Digest(stage, true);
+            Begin(op);
+            try {
+                if (old != null) {
+                    string previous = Combine(Root, old.destination);
+                    string data = ChangeExtension(previous, ".coop");
+                    if (File.Exists(previous) && Hash(previous) == Hash(Combine(data, "host_save.sv")))
+                        File.Move(previous, archived + ".sv");
+                    Directory.Move(data, archived);
+                }
+                Directory.Move(stage, side);
+                File.Move(stage + ".tmp", anchor);
+                File.Delete(Journal);
+            } catch { Rollback(op); throw; }
+        } finally {
+            if (!File.Exists(Journal)) {
+                if (File.Exists(stage + ".tmp")) File.Delete(stage + ".tmp");
+                if (Directory.Exists(stage)) Directory.Delete(stage, true);
             }
-            Directory.Move(stage, side);
-            moved = true;
-            File.Move(stage + ".tmp", anchor);
-            published = true;
-            return Undo;
-        } catch { Undo(); throw; }
-        finally {
-            if (File.Exists(stage + ".tmp")) File.Delete(stage + ".tmp");
-            if (Directory.Exists(stage)) Directory.Delete(stage, true);
         }
+
+        // Host transfer can undo after PrepareLoad releases the lock. Never
+        // revert over a newer publication or collect a live rollback target.
+        return () => {
+            using var undoGate = Gate();
+            Recover();
+            if (Read(slot)?.destination != id + ".sv") throw new IOException("Slot has changed since transfer.");
+            op.undo = true;
+            Begin(op);
+            Rollback(op);
+        };
     }
 }
 #endif

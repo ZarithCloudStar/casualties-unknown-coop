@@ -248,6 +248,7 @@ public static class Item_Update_MultiplayerPatch {
         ItemSync.SpentDestroy(__instance);
         // the host already freed this id. a cleared go made OnDestroy miss the mesh, and the
         // condition early-out below would keep that closed fruit in the slot.
+        if (!Net.IsRunning) return true;
         if (Net.IsClient && __instance != null && NetObjectRegistry.TryGetSyncInfo(__instance, out SyncInfo deadSi) && deadSi.IsDestroyed) {
             UnityEngine.Object.Destroy(__instance.gameObject);
             return false;
@@ -2210,11 +2211,16 @@ internal class ItemSync : CasualtiesTogetherSingleton {
             HeldSeat.Seat(body, item, slot);
     }
 
+    // This helper applies network inventory changes. Vanilla handles offline drops.
+    internal static bool ShouldRunSafeUnload(ItemsContainerInfo info) =>
+        Net.IsRunning && info != null && info.has_container && info.item != null;
+
     public static void SafeUnloadItem(Item item) {
+        if (!Net.IsRunning || item == null) return;
         SafeUnloadItem(ItemGetContainerInfo(item));
     }
     public static void SafeUnloadItem(ItemsContainerInfo ici)  {
-        if (!KrokV5Optimization.FixInvSync.SkipLoose(ici))
+        if (!ShouldRunSafeUnload(ici))
             return;
         if (ici.has_container) {
             SyncInfo si = null;

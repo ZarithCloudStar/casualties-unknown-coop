@@ -26,7 +26,12 @@ internal static class UnloadPhysicsPhase {
         Collider2D[] colliders = item.GetComponentsInChildren<Collider2D>(true);
         bool[] wasEnabled = new bool[colliders.Length];
         for (int i = 0; i < colliders.Length; i++) {
-            if (colliders[i] == null) continue;
+            var part = colliders[i];
+            if (part == null || part.GetComponentInParent<Item>(true) != item ||
+                (part.attachedRigidbody != null && part.attachedRigidbody != item.rb)) {
+                colliders[i] = null;
+                continue;
+            }
             wasEnabled[i] = colliders[i].enabled;
             colliders[i].enabled = false;
         }
@@ -35,15 +40,16 @@ internal static class UnloadPhysicsPhase {
         return new State { item = item, colliders = colliders, wasEnabled = wasEnabled, wasSimulated = simulated };
     }
 
-    static void Restore(State state, bool forceWorld) {
+    static void Restore(State state, bool completed) {
         if (state == null || state.item == null) return;
-        bool free = state.item.transform.parent == null;
+        // Only a successful drop that ended unparented can enable world physics.
+        bool free = completed && state.item.transform.parent == null;
         for (int i = 0; i < state.colliders.Length; i++) {
             if (state.colliders[i] == null) continue;
-            state.colliders[i].enabled = free || forceWorld ? true : state.wasEnabled[i];
+            state.colliders[i].enabled = free || state.wasEnabled[i];
         }
         if (state.item.rb != null) {
-            if (free || forceWorld) {
+            if (free) {
                 state.item.rb.bodyType = RigidbodyType2D.Dynamic;
                 state.item.rb.simulated = true;
             } else {
@@ -59,25 +65,25 @@ internal static class UnloadPhysicsPhase {
             if (__instance == null) return;
             try { __state = Capture(__instance.GetItem(slot)); } catch { }
         }
-        static void Postfix(State __state) => Restore(__state, false);
+        static void Finalizer(State __state, System.Exception __exception) => Restore(__state, __exception == null);
     }
 
     [HarmonyPatch(typeof(Body), "DropItem", new[] { typeof(Item) })]
     internal static class Body_DropItemObject_PhasePatch {
         static void Prefix(Item item, out State __state) => __state = Capture(item);
-        static void Postfix(State __state) => Restore(__state, false);
+        static void Finalizer(State __state, System.Exception __exception) => Restore(__state, __exception == null);
     }
 
     [HarmonyPatch(typeof(Body), "DropWearable", new[] { typeof(Item) })]
     internal static class Body_DropWearable_PhasePatch {
         static void Prefix(Item item, out State __state) => __state = Capture(item);
-        static void Postfix(State __state) => Restore(__state, false);
+        static void Finalizer(State __state, System.Exception __exception) => Restore(__state, __exception == null);
     }
 
     [HarmonyPatch(typeof(Container), nameof(Container.UnloadItem))]
     internal static class Container_UnloadItem_PhasePatch {
         static void Prefix(Item item, out State __state) => __state = Capture(item);
-        static void Postfix(State __state) => Restore(__state, true);
+        static void Finalizer(State __state, System.Exception __exception) => Restore(__state, __exception == null);
     }
 
     [HarmonyPatch(typeof(Container), nameof(Container.UnloadAllItems))]
@@ -91,9 +97,9 @@ internal static class UnloadPhysicsPhase {
                 if (item != null) __state.Add(Capture(item));
             }
         }
-        static void Postfix(List<State> __state) {
+        static void Finalizer(List<State> __state, System.Exception __exception) {
             if (__state == null) return;
-            for (int i = 0; i < __state.Count; i++) Restore(__state[i], true);
+            for (int i = 0; i < __state.Count; i++) Restore(__state[i], __exception == null);
         }
     }
 }

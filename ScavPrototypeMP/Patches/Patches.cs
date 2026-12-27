@@ -708,7 +708,6 @@ __instance.GetCoUtilsInstance().SelectForMPOverride();
 return true;
 }
 
-static float lastgunangle = 0.0f;
 static void Postfix(Body __instance, bool __state) {
 if (__state) return;
 if (Net.IsRunning && SpeechCharContext.scope > 0) {
@@ -759,15 +758,15 @@ num7 = -1f;
 //OG: Body.Update
 body.armsAnimator.SetBool("gun", true);
 
-float value2 = Mathf.Lerp(lastgunangle,
+float value2 = Mathf.Lerp(npc.lastGunAngle,
 Vector2.SignedAngle(body.transform.right * num7, (plr.is_pointingfingeratTARGET - (Vector2)body.limbs[1].transform.position).normalized) * num7 - num21 * num7,
 Time.deltaTime * 8f * body.slots[body.handSlot].armPowerMult
 );
 body.armsAnimator.SetFloat("gunangle", value2);
-lastgunangle = value2;
+npc.lastGunAngle = value2;
 
 } else {
-lastgunangle = body.armsAnimator.GetFloat("gunangle");
+npc.lastGunAngle = body.armsAnimator.GetFloat("gunangle");
 }
 
 }
@@ -1011,6 +1010,13 @@ origColSize = __instance.origColSize;
 
 [HarmonyPatch(typeof(Body), nameof(Body.Start))]
 public static class Body_Start_MultiplayerPatch {
+static int ignoredPlayerLayer = -1;
+
+internal static void RestorePlayerCollisions() {
+if (ignoredPlayerLayer < 0) return;
+Physics2D.IgnoreLayerCollision(ignoredPlayerLayer, ignoredPlayerLayer, false);
+ignoredPlayerLayer = -1;
+}
 
 
 public static string BodyToString(this Body b) {
@@ -1074,7 +1080,12 @@ StartChallenges.Initialize(__instance, pb.plr);
 log.error($"Body_Start_MultiplayerPatch SERVER READING SAVE:\nPlayerBody: {pb}\npid: {pid}\n" + e.ToString());
 }
 
-Physics2D.IgnoreLayerCollision(LayerMask.GetMask("Player"), LayerMask.GetMask("Player"), true);
+if (!Net.IsRunning) return;
+int playerLayer = LayerMask.NameToLayer("Player");
+if (playerLayer >= 0 && !Physics2D.GetIgnoreLayerCollision(playerLayer, playerLayer)) {
+Physics2D.IgnoreLayerCollision(playerLayer, playerLayer, true);
+ignoredPlayerLayer = playerLayer;
+}
 
 foreach (var other_body in GameObject.FindObjectsOfType<Body>()) {
 
@@ -1379,7 +1390,8 @@ PreventFromDying_Stolen(item);
 if (Net.IsServer) {
 
 server_sync_timer += Time.unscaledDeltaTime;
-if (server_sync_timer > 0.05f) {
+if (server_sync_timer >= 0.05f) {
+server_sync_timer %= 0.05f;
 var writer = Net.CreateWriter(NetmsgId.CLIENT_Tutorial_GlobalState);
 
 writer.Put((Vector2)__instance.handPos);

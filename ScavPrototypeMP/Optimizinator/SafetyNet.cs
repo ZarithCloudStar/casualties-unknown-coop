@@ -38,7 +38,7 @@ internal static class SafetyNet
 	// host only. one quadrant, then the next, then the next living player, then the wait.
 	internal static void Tick()
 	{
-		if (!Net.IsServer)
+		if (!Net.LiveServer)
 			return;
 
 		if (_waiting)

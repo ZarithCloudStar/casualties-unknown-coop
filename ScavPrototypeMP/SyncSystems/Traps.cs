@@ -530,35 +530,19 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
     void Update() {
         if (!Net.IsRunning) return;
 
-        float dist = 999999;
-
-
+        if (og == null) return;
         SyncInfo si = null;
-        if (Net.IsClient) { // make the turret not shoot if im client, only when specifically requested by the server 
-
-            dist = KM.DistanceSqr(PlayerCamera.main.transform.position, this.transform.position);
-
-
-            //if (!client_forceshoot) {
-            //    didShoot = false;
-            //    beepTime = 0f;
-            //} 
-            //if (client_forceshoot && didShoot) {
-            //    client_forceshoot = false;
-            //}
-
+        if (Net.IsClient) {
             NetObjectRegistry.SyncRegistry.TryGetValue(gameObject, out si);
             
         } else {
 
-            dist = NetBody.GetNearestBody(this.transform.position, true, false).Item2;
+            var dist = NetBody.GetNearestBody(this.transform.position, true, false).Item2;
 
-            if (dist < 10000) {
-                // just register it
-                if (NetObjectRegistry.TryGetSyncInfoOrRegister(gameObject, out si)) {
-                }
-
-            }
+            if (dist < 10000)
+                NetObjectRegistry.TryGetSyncInfoOrRegister(gameObject, out si);
+            else
+                NetObjectRegistry.TryGetSyncInfo(gameObject, out si);
         }
 
         if (Net.IsClient && si == null && GetComponentInParent<Body>() != null) {
@@ -574,6 +558,8 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
                 Destroy(gameObject);
             return;
         }
+        if (si != null && (si.IsDestroyed || si.go != gameObject)) return;
+        if (Net.IsClient && si == null) return;
         if (strayLogged && si != null) {
             strayLogged = false;
             og.enabled = true;
@@ -588,14 +574,14 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
                 var writer = Net.CreateWriter(NetmsgId.SERVER_TurretDoBeep);
                 writer.Put(si.syncId);
                 writer.Put((Vector2)transform.position);
-                writer.Put(og.spr.isVisible);
+                writer.Put(og.spr != null && og.spr.isVisible);
                 Net.Client_Send(DeliveryMethod.ReliableUnordered, writer);
                 // WRITER END;
                 
             } else {
                 NetObjectRegistry.SafeNewGO(gameObject);
 
-                if (si != null || NetObjectRegistry.TryGetSyncInfo(gameObject,out si)) {
+                if (NetObjectRegistry.TryGetSyncInfo(gameObject, out si) && si != null && !si.IsDestroyed && si.go == gameObject) {
 
                     var writer = Net.CreateWriter(NetmsgId.CLIENT_TurretDoBeep_Relay);
                     writer.Put(si.syncId);
@@ -614,11 +600,11 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
         if (!last_didShoot && didShoot) {
 
             if (Net.IsServer) {
-                if (si != null || NetObjectRegistry.TryGetSyncInfo(gameObject, out si)) {
+                if (si != null) {
                     Multiplayer.Server_SendRelayMessageToClients((byte)NetmsgId.CLIENT_TurretDoShoot_Relay, si.syncId, true, false);
                 }
             } else {
-                if ( ScavPlayer.LocalPlayer.TryGetNetBody(out var nb)) {
+                if (ScavPlayer.LocalPlayer != null && ScavPlayer.LocalPlayer.TryGetNetBody(out var nb)) {
                     nb.SetNetHealthSyncIgnoreTime();
                 }
             }
@@ -660,7 +646,7 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
                 // position comparison, which almost never matches quantized
                 // network positions and cannot distinguish a client ghost.
                 if (NetObjectRegistry.TryGetSyncInfo(turretId, out var turretSi) &&
-                    turretSi != null && turretSi.go != null &&
+                    turretSi != null && !turretSi.IsDestroyed && turretSi.go != null &&
                     turretSi.go.TryGetComponent(out TurretScript owned)) {
                     owned.GetOrAddComponent<TrackerTurret>().NudgeBeep(isVisible);
                     return;
@@ -702,7 +688,8 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
         reader.Get(out knetid turretid);
         reader.Get(out bool isVisible);
 
-        if (NetObjectRegistry.TryGetSyncInfo(turretid, out var si)) {
+        if (NetObjectRegistry.TryGetSyncInfo(turretid, out var si) && si != null && !si.IsDestroyed &&
+            si.go != null && si.go.TryGetComponent<TurretScript>(out var turret)) {
             if (DebugHelp._DEV_VISUALISE_NET_EVENTS) DebugHelp.OnNetEvent(si.go.transform.position, $"C: TurretDoBeep_Relay  ");
 
             var tst = si.go.GetOrAddComponent<TrackerTurret>();
@@ -714,7 +701,8 @@ public class TrackerTurret : BaseComponentTracker<TurretScript> {
     static void Client_TurretDoShoot_Relay(knetid _, LiteNetLib.Utils.NetDataReader reader) {
         reader.Get(out knetid turretid);
 
-        if (NetObjectRegistry.TryGetSyncInfo(turretid, out var si) ) {
+        if (NetObjectRegistry.TryGetSyncInfo(turretid, out var si) && si != null && !si.IsDestroyed &&
+            si.go != null && si.go.TryGetComponent<TurretScript>(out var turret)) {
 
             var tst = si.go.GetOrAddComponent<TrackerTurret>();
 
@@ -770,14 +758,14 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
     void PullHostSpent() {
         if (Net.IsServer || hostLocked)
             return;
-        if (NetObjectRegistry.TryGetSyncInfo(gameObject, out var si) && si.specialdata1.Value != 0)
+        if (NetObjectRegistry.TryGetSyncInfo(gameObject, out var si) && si != null && !si.IsDestroyed && si.specialdata1.Value != 0)
             soundcannon_spent(si.specialdata2.Value);
     }
 
     void PublishSpent() {
         if (!Net.IsServer)
             return;
-        if (!NetObjectRegistry.TryGetSyncInfo(gameObject, out var si))
+        if (!NetObjectRegistry.TryGetSyncInfo(gameObject, out var si) || si == null || si.IsDestroyed)
             return;
         si.specialdata1.Value = 1;
         si.specialdata2.Value = endAngle;
@@ -805,6 +793,13 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
     }
 
 
+    static bool TryTarget(ScavPlayer player, out NetBody target) {
+        target = player != null && player.body != null ? player.netBody : null;
+        int head = (int)Body.LimbNum.Head;
+        return target != null && target.body == player.body && target.body.limbs != null &&
+            target.body.limbs.Length > head && target.body.limbs[head] != null && target.body.limbs[0] != null;
+    }
+
     // returns just closest body if none are visible
     public static NetBody GetClosestVisibleBody(Transform me) {
 
@@ -816,18 +811,19 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
 
         foreach (var item in ScavPlayer.BodyToPlayerDict) {
 
-            var headpos = item.Value.netBody.GetHeadPos();
+            if (!TryTarget(item.Value, out var target)) continue;
+            var headpos = target.GetHeadPos();
 
             var dist = KM.DistanceSqr(me.position,headpos);
 
             if (dist < closestdist ) {
                 closestdist = dist;
-                closestbody = item.Value.netBody;
+                closestbody = target;
             }
 
             if (dist < closestvisibledist && CanSeePos(me,headpos)) {
                 closestvisibledist = dist;
-                closestvisiblebody = item.Value.netBody;
+                closestvisiblebody = target;
             }
         }
 
@@ -838,6 +834,11 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
 
     // the original  Update() is disabled, because the entire funcion is inflexible
     void Update() {
+        if (!Net.IsRunning) {
+            Destroy(this);
+            return;
+        }
+        if (og == null || transform.childCount == 0) return;
         PullHostSpent();
 
         if (spent) {
@@ -849,11 +850,6 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
         if (!WorldGeneration.world || WorldGeneration.world.generatingWorld) {
             return;
         }
-        if (!Net.IsRunning) {
-            Destroy(this);
-        }
-
-
         checkTime -= Time.deltaTime;
         if (checkTime < 0f) {
             checkTime = Net.IsClient ? 0.4f : 0.1f;
@@ -870,7 +866,8 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
 
                 foreach (var item in ScavPlayer.BodyToPlayerDict) {
 
-                    var headpos = item.Key.limbs[(int)Body.LimbNum.Head].transform.position;
+                    if (!TryTarget(item.Value, out var target)) continue;
+                    var headpos = target.GetHeadPos();
 
                     if (KM.DistanceCheck(transform.position, headpos, maxDistance) && CanSeePos(this.transform,headpos)) {
                         charging = true;
@@ -881,7 +878,7 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
             }
         }
 
-        if (!NetObjectRegistry.TryGetSyncInfo(gameObject, out var si)) {
+        if (!NetObjectRegistry.TryGetSyncInfo(gameObject, out var si) || si == null || si.IsDestroyed) {
             return;
         }
 
@@ -917,9 +914,7 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
         }
 
         var closestplayerbody = GetClosestVisibleBody(this.transform);
-        var closestbody = closestplayerbody.body;
-
-        Vector2 nearestplrpos = closestbody.transform.position;
+        if (closestplayerbody == null) return;
         Vector2 nearestheadpos = closestplayerbody.GetHeadPos();
         
         var goallookdir = -KM.NormalTo(nearestheadpos,base.transform.position, out var distance);
@@ -950,11 +945,12 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
 
         foreach (var plr in ScavPlayer.AllLivingPlayers) {
 
+            if (!TryTarget(plr, out var target)) continue;
             var body = plr.body;
 #if FULLGAME
             if (JoinSpawnProtection.BlocksDamage(body)) continue;
 #endif
-            var headpos = plr.netBody.GetHeadPos();
+            var headpos = target.GetHeadPos();
 
 
             var gaollookdirforthisplr = -KM.NormalTo(headpos, base.transform.position, out var distance_to_this_plr);
@@ -972,45 +968,40 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
                 
                 //OG: SoundCannon.Update
 
-                if (body.bodyAffect.wasWater) {
-                    if (plr.IsLocal)
-                        Sound.Play("sonarmegaouchfixed", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
+                bool underwater = body.bodyAffect != null && body.bodyAffect.wasWater;
+                if (plr.IsLocal) {
+                    Sound.Play(underwater ? "sonarmegaouchfixed" : "sonarouch", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
+                    Sound.Play("tinnitus", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
+                    if (PlayerCamera.main != null) {
+                        PlayerCamera.main.shaker.Shake(underwater ? 3000f : 1000f);
+                        PlayerCamera.main.bonusAbber = underwater ? -70f : -30f;
+                        PlayerCamera.main.globalMuteTime += underwater ? 120f : 30f;
+                    }
+                    body.eyeCloseTime = 10f;
+                    body.eyeScareTime = 25f;
+                }
+                if (!Net.IsServer) continue;
+                if (underwater) {
                     body.hearingLoss = 100f;
                     body.internalBleeding += 100f;
                     body.happiness -= 10f;
                     body.shock = 100f;
                     body.limbs[0].pain = 100f;
                     body.brainHealth -= 20f;
-                    if (plr.IsLocal) { 
-                        PlayerCamera.main.shaker.Shake(3000f);
-                        PlayerCamera.main.bonusAbber = -70f;
-                        PlayerCamera.main.globalMuteTime += 120f;
-                    }
                 } else {
-                    if (plr.IsLocal)
-                        Sound.Play("sonarouch", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
                     body.hearingLoss += 60f;
                     body.internalBleeding += UnityEngine.Random.Range(20f, 30f);
                     body.happiness -= 2f;
                     body.shock = 65f;
                     body.limbs[0].pain = 80f;
                     body.brainHealth -= 5f;
-                    if (plr.IsLocal) {
-                        PlayerCamera.main.shaker.Shake(1000f);
-                        PlayerCamera.main.bonusAbber = -30f;
-                        PlayerCamera.main.globalMuteTime += 30f;
-                    }
-                }
-                if (plr.IsLocal) {
-                    Sound.Play("tinnitus", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
                 }
                 body.consciousness -= 69f;
-                body.eyeCloseTime = 10f;
-                body.eyeScareTime = 25f;
                 body.adrenaline += 100f;
                 body.respiratoryRate = 0f;
                 Limb[] limbs = body.limbs;
                 foreach (Limb obj in limbs) {
+                    if (obj == null) continue;
                     obj.muscleHealth -= UnityEngine.Random.Range(20f, 30f);
                     obj.pain += 40f;
                 }
@@ -1020,12 +1011,14 @@ public class TrackerSoundCannon : BaseComponentTracker<SoundCannon> {
                     continue;
 
                 //OG: SoundCannon.Update
-                body.consciousness -= 30f;
-                body.eyeScareTime = 4f;
+                if (Net.IsServer) body.consciousness -= 30f;
                 if (plr.IsLocal) {
+                    body.eyeScareTime = 4f;
                     Sound.Play("sonarouchblocked", base.transform.position, twoDimensional: true, pitchShift: false, null, 1f, 1f, noReverb: false, ignoreMixer: true);
-                    PlayerCamera.main.shaker.Shake();
-                    PlayerCamera.main.globalMuteTime += 3f;
+                    if (PlayerCamera.main != null) {
+                        PlayerCamera.main.shaker.Shake();
+                        PlayerCamera.main.globalMuteTime += 3f;
+                    }
                 }
             }
         }
@@ -1522,7 +1515,8 @@ public class ScavTraps : CasualtiesTogetherSingleton {
 
         reader.Get(out knetid syncid);
 
-        if (NetObjectRegistry.TryGetSyncInfo(syncid, out var si) && si.go.TryGetComponent(out TrackerSoundCannon tr) && !tr.spent) {
+        if (NetObjectRegistry.TryGetSyncInfo(syncid, out var si) && si != null && !si.IsDestroyed &&
+            si.go != null && si.go.TryGetComponent(out TrackerSoundCannon tr) && !tr.spent) {
             tr.charging = true;
         }
 

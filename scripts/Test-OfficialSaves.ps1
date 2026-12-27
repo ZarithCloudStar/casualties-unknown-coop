@@ -1,4 +1,5 @@
 param(
+    [string]$SlotCopy,
     $Sample558='build/ui-fix-regression/three-new-final/build/evidence/codex-three-new/drop/save',
     $Sample556='F:/cu-port/review/inv-test-old-save/slots/slot1/99fa26f763b64037b82a66eef0f073bb',
     [string]$GamePath='D:\steam\steamapps\common\Casualties Unknown'
@@ -30,7 +31,7 @@ foreach ($f in Get-ChildItem $runtime.FullName -File -Filter '*.dll') {
 }
 $parse=[Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithPreprocessorSymbols([string[]]@('FULLGAME'))
 $trees=[Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
-foreach ($entry in @('scripts/OfficialSaveTests.cs','ScavPrototypeMP/Compatibility/LegacyMigration.cs','ScavPrototypeMP/Compatibility/OfficialSlots.cs','ScavPrototypeMP/UI/SlotPicker.cs')) {
+foreach ($entry in @('scripts/OfficialSaveTests.cs','ScavPrototypeMP/Extras/AtomicCheckpoint.cs','ScavPrototypeMP/Compatibility/LegacyMigration.cs','ScavPrototypeMP/Compatibility/OfficialSlots.cs','ScavPrototypeMP/UI/SlotPicker.cs')) {
     $path=(Resolve-Path $entry).Path
     $trees.Add([Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText($path),$parse,$path))
 }
@@ -44,5 +45,5 @@ try {
 } finally { $stream.Dispose() }
 '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}' |
     Set-Content -LiteralPath (Join-Path $out "$Name.runtimeconfig.json") -Encoding utf8
-& dotnet $dll $out (Join-Path $repo 'build/coop4-ShipFullgame/CasualtiesMP.dll') $Sample558 $Sample556 $GamePath
+& dotnet $dll $out (Join-Path $repo 'build/coop4-ShipFullgame/CasualtiesMP.dll') $Sample558 $Sample556 $GamePath $SlotCopy
 if ($LASTEXITCODE) { throw 'Official save tests failed.' }

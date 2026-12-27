@@ -8,6 +8,8 @@ using Together;
 
 static class Program {
     static int checks;
+    static readonly bool BeforeBaseline = Environment.GetEnvironmentVariable("CT_TEST_PREBASELINE") == "1";
+    static byte[] oldDiff;
     static readonly MethodInfo ServerTick = typeof(ServerEntityManager)
         .GetMethod("OnLogicTick", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -20,7 +22,9 @@ static class Program {
     static byte[] SendBaseline(ServerEntityManager server, MemoryPeer wire) {
         for (int i = 0; i < 3 && wire.Reliable.Count == 0; i++) ServerTick.Invoke(server, null);
         byte[] payload = wire.Reliable.Dequeue();
-        Check(payload.Length >= 2 && payload[1] == 3, "real LES reliable baseline packet");
+        Check(payload.Length >= 2 && payload[1] == 3 && LesClientSession.IsBaseline(payload, 10) &&
+              !LesClientSession.IsBaseline(payload, 11) && !LesClientSession.IsBaseline(payload.AsSpan(0, 1), 10),
+              "real LES reliable baseline packet");
         return payload;
     }
 
@@ -79,10 +83,118 @@ static class Program {
         throw new InvalidOperationException("The production LES prefix did not reject the invalid state.");
     }
 
+    static void CheckBeforeBaseline(byte[] diff, byte[] baseline, Row distant) {
+        var fresh = new LesClientSession(new Types(), new MemoryPeer(), 10);
+        Check(diff[1] == 4 && fresh.Receive(diff) == null, "T07 drops a real final diff before LES preload");
+        fresh.Update();
+        Check(!fresh.HasBaseline && fresh.Manager.EntitiesCount == 0 && fresh.Manager.RawTargetServerTick == 0,
+              "T07 no partial world or pending target");
+        Check(fresh.Receive(baseline) == DeserializeResult.Done && fresh.HasBaseline &&
+              fresh.Manager.GetEntityById<Row>(distant)?.Value.Value == 32,
+              "T07 late baseline restores the expected entity");
+        int count = fresh.Manager.EntitiesCount;
+        Check(fresh.Receive(baseline) == DeserializeResult.Done && fresh.HasBaseline &&
+              fresh.Manager.EntitiesCount == count, "T07 duplicate baseline preserves entity count");
+        Check(fresh.Receive(diff) == DeserializeResult.Done &&
+              fresh.Manager.RawTargetServerTick != fresh.Manager.RawServerTick,
+              "T07 the same diff advances the target after baseline");
+    }
+
+    static void CheckDiff(int phase, int delay, int pause = -1, int churn = 0) {
+        var wire = new MemoryPeer();
+        var input = new MemoryPeer();
+        var server = new ServerEntityManager(new Types(), 10, 30, ServerSendRate.EqualToFPS);
+        var session = new LesClientSession(new Types(), input, 10);
+        var client = session.Manager;
+        var pawn = server.AddEntity<Row>(row => row.Value.Value = 17);
+        var distant = server.AddEntity<Row>(row => row.Value.Value = 32);
+        var retired = new List<EntitySharedReference>();
+        Row changing = pause < 0 ? null : server.AddEntity<Row>();
+        var player = server.AddPlayer(wire);
+        server.AddController<Controller>(player,pawn);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var tick = typeof(EntityManager).GetField("_tick", flags);
+        var clientTick = typeof(ClientEntityManager).GetMethod("OnLogicTick", flags);
+        var sendInput = typeof(ClientEntityManager).GetMethod("SendBufferedInput", flags);
+        var timer = typeof(ClientEntityManager).GetField("_remoteInterpolationTimer", flags);
+        var pending = new Queue<(int due, byte[] bytes)>();
+        var baseline = SendBaseline(server,wire);
+        session.Receive(baseline);
+        int diffs=0;
+        int peak = 0, headers = 0;
+        object Field(string name) => typeof(ClientEntityManager).GetField(name, flags).GetValue(client);
+        for(int frame=1; frame<=64+churn; frame++) {
+            tick.SetValue(server,(ushort)frame);
+            if(pause>=0 && frame>=28 && (frame<28+churn || (frame>=44+churn && frame<52+churn))) {
+                retired.Add(changing);
+                changing.Destroy();
+                changing = server.AddEntity<Row>(r => r.Value.Value=frame);
+            }
+            if(frame==16+phase) distant.Value.Value=123;
+            ServerTick.Invoke(server,null);
+            while(wire.Unreliable.Count>0) {
+                var diff = wire.Unreliable.Dequeue();
+                if (BeforeBaseline && oldDiff == null) {
+                    oldDiff = diff;
+                    CheckBeforeBaseline(diff, baseline, distant);
+                }
+                pending.Enqueue((frame+delay,diff));
+                diffs++;
+            }
+            while(pending.Count>0 && pending.Peek().due<=frame)
+                session.Receive(pending.Dequeue().bytes);
+            if (BeforeBaseline && phase == 0 && delay == 0 && frame == 42) {
+                ushort target = client.RawTargetServerTick;
+                Check(target > 2 && session.Receive(oldDiff) == DeserializeResult.Done &&
+                      client.RawTargetServerTick == target && session.HasBaseline,
+                      "T07 LES ignores a stale diff after catch-up without losing the baseline");
+            }
+            if(frame>=28 && frame<28+(pause<0 ? 6 : pause)) continue; // force a small catch-up burst
+            timer.SetValue(client,0.05f);
+            session.Update();
+            if(pause>=0) {
+                // Drive the real buffered input channel across the pause. Finish
+                // with a stable nonzero command so interpolation can converge.
+                foreach (var controller in client.GetControllers<Controller>()) controller.Command(frame < 52+churn ? frame : 700);
+                peak = Math.Max(peak,(int)Field("_entitiesToRemoveCount"));
+                var h = Field("_storedInputHeaders");
+                headers = (int)h.GetType().GetProperty("Count").GetValue(h);
+            }
+            clientTick.Invoke(client,null);
+            tick.SetValue(client,(ushort)(client.Tick+1));
+            sendInput.Invoke(client,null);
+            while(input.Unreliable.Count>0) server.Deserialize(player,input.Unreliable.Dequeue());
+        }
+        if (pause>=0) {
+            Check(pawn.Input.Value == 700 && client.GetEntityById<Row>(pawn).Input.Value == 700,
+                  $"T06 buffered nonzero command converges after {pause} paused ticks");
+            var ids = new HashSet<ushort>();
+            foreach (var id in retired) ids.Add(id.Id);
+            ids.Add(changing.Id);
+            Console.WriteLine($"burst={pause} reused={retired.Count+1-ids.Count} removed={retired.Count} peakPending={peak} finalPending={Field("_entitiesToRemoveCount")} headers={headers} ack={Field("_lastReceivedInputTick")} tick={client.Tick} entities={client.EntitiesCount}/{server.EntitiesCount}");
+            Check(headers <= 4 && (ushort)Field("_lastReceivedInputTick") >= client.Tick-6 &&
+                  ids.Count < retired.Count+1 &&
+                  !(bool)Field("_catchUpMissed") && (int)Field("_entitiesToRemoveCount")==0 &&
+                  retired.TrueForAll(id=>client.GetEntityById<Row>(id)==null) &&
+                  client.GetEntityById<Row>(changing)?.Value.Value==changing.Value.Value,
+                  $"T06 no stale references after {pause} paused ticks");
+        }
+        Check(diffs>10 && client.GetEntityById<Row>(distant)?.Value.Value==123 &&
+              client.GetEntityById<Row>(pawn)?.IsLocalControlled==true && client.EntitiesCount==server.EntitiesCount,
+              $"LES one-shot phase={phase} delay={delay} after catch-up, packets={diffs}");
+    }
+
     static void Main() {
+        foreach (int burst in new[]{3,10,50}) {
+            CheckDiff(0,0,0,burst);
+            CheckDiff(0,0,burst,burst);
+        }
+        foreach (int delay in new[]{0,2,6})
+            for(int phase=0;phase<4;phase++) CheckDiff(phase,delay);
         var wire = new MemoryPeer();
         var server = new ServerEntityManager(new Types(), 10, 30, ServerSendRate.EqualToFPS);
-        var previous = new ClientEntityManager(new Types(), new MemoryPeer(), 10);
+        var previousSession = new LesClientSession(new Types(), new MemoryPeer(), 10);
+        var previous = previousSession.Manager;
         var local = server.AddEntity<Row>(row => row.Value.Value = 17);
         var carried = server.AddEntity<Row>(row => row.Value.Value = 32);
         var stale = server.AddEntity<Row>(row => row.Value.Value = -1);
@@ -90,14 +202,23 @@ static class Program {
         var player = server.AddPlayer(wire);
         server.AddController<Controller>(player, local);
         byte[] oldBaseline = SendBaseline(server, wire);
-        Check(previous.Deserialize(oldBaseline) == DeserializeResult.Done, "initial baseline applies");
+        Check(previousSession.Receive(oldBaseline) == DeserializeResult.Done, "initial baseline applies");
         CheckStateValidation(previous);
         Check(previous.GetEntityById<Row>(staleId) != null, "old entity exists before reload");
         int expectedCount = previous.EntitiesCount - 1; // The old world's extra row must be absent.
         stale.Destroy();
         server.RequestFullBaseline(player);
-        Check(previous.Deserialize(SendBaseline(server, wire)) == DeserializeResult.Done &&
+        Check(previousSession.Receive(SendBaseline(server, wire)) == DeserializeResult.Done &&
             previous.GetEntityById<Row>(staleId) != null, "baseline alone leaves a missed deletion behind");
+
+        if (BeforeBaseline) {
+            var interrupted = new LesClientSession(new Types(), new MemoryPeer(), 10);
+            Check(interrupted.Receive(oldBaseline[..^1]) == DeserializeResult.Error && !interrupted.HasBaseline,
+                  "T07 truncated baseline cannot enable simulation");
+            interrupted.Update();
+            Check(interrupted.Receive(oldDiff) == null && interrupted.Manager.EntitiesCount == 0,
+                  "T07 diff after failed baseline is dropped before disconnect");
+        }
 
         // Each reconnect creates a new client manager and consumes a normal baseline.
         server.RemovePlayer(player);
@@ -105,11 +226,15 @@ static class Program {
         for (int i = 0; i < 2; i++) {
             var rejoinWire = new MemoryPeer();
             var rejoined = server.AddPlayer(rejoinWire);
-            var rejoinedClient = new ClientEntityManager(new Types(), new MemoryPeer(), 10);
+            var session = new LesClientSession(new Types(), new MemoryPeer(), 10);
+            var rejoinedClient = session.Manager;
             var restored = server.AddEntity<Row>(row => row.Value.Value = 17);
             server.AddController<Controller>(rejoined, restored);
             Check(!ReferenceEquals(rejoined, player), "ordinary rejoin has a fresh server connection instance");
-            Check(rejoinedClient.Deserialize(SendBaseline(server, rejoinWire)) == DeserializeResult.Done,
+            if (BeforeBaseline)
+                Check(session.Receive(oldDiff) == null && !session.HasBaseline && rejoinedClient.EntitiesCount == 0,
+                      "T07 rejoin drops old diff before its own baseline");
+            Check(session.Receive(SendBaseline(server, rejoinWire)) == DeserializeResult.Done,
                 "ordinary rejoin accepts the unwrapped LES baseline");
             Check(rejoinedClient.GetEntityById<Row>(staleId) == null &&
                 rejoinedClient.GetEntityById<Row>(restored)?.IsLocalControlled == true &&
@@ -123,11 +248,18 @@ static class Program {
 
     sealed class Row : PawnLogic {
         internal SyncVar<int> Value;
+        internal SyncVar<int> Input;
         internal Row(EntityParams parameters) : base(parameters) { }
     }
 
     sealed class Controller : HumanControllerLogic<int, Row> {
         internal Controller(EntityParams parameters) : base(parameters) { }
+        internal void Command(int value) => ModifyPendingInput() = value;
+        protected override void BeforeControlledUpdate() {
+            base.BeforeControlledUpdate();
+            if (IsServer && ControlledEntity != null)
+                ControlledEntity.Input.Value = CurrentInput;
+        }
     }
 
     sealed class Types : EntityTypesMap {
@@ -143,7 +275,8 @@ static class Program {
     sealed class MemoryPeer : AbstractNetPeer {
         internal readonly Queue<byte[]> Reliable = new();
         public override void SendReliableOrdered(ReadOnlySpan<byte> data) => Reliable.Enqueue(data.ToArray());
-        public override void SendUnreliable(ReadOnlySpan<byte> data) { }
+        internal readonly Queue<byte[]> Unreliable = new();
+        public override void SendUnreliable(ReadOnlySpan<byte> data) => Unreliable.Enqueue(data.ToArray());
         public override void TriggerSend() { }
         public override int GetMaxUnreliablePacketSize() => 1000;
     }

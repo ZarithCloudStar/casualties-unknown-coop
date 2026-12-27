@@ -58,7 +58,7 @@ public static class PlayerCheckpoint {
         // in the frames between worldgen completion and deferred restoration.
         if (Util.GameIsFull() && DeferredPlayerSaveRestore.InProgress) return;
 #endif
-        if (_writing || !Net.IsServer || !Util.IsWorldGenerated())
+        if (_writing || !Net.LiveServer || !Util.IsWorldGenerated())
             return;
         var world = WorldGeneration.world;
         if (world == null || world.generatingWorld)
@@ -114,7 +114,7 @@ public static class PlayerCheckpoint {
             return;
         if (_writing || plr == null || plr.body == null || PlayerCamera.main == null)
             return;
-        if (!Net.IsServer)
+        if (!Net.LiveServer)
             return;
         if (plr.checkpointRestoreFailed) {
 #if FULLGAME
@@ -127,17 +127,18 @@ public static class PlayerCheckpoint {
         var previousPath = SavesystemPatch.savedatapathreplacement;
         try {
             var folder = Folder(plr);
-            Directory.CreateDirectory(folder);
-            // read before WriteForced replaces the file
+            SaveSystem_SaveGame_MultiplayerPatch.CheckTarget(folder);
             TryReadSpecies(plr.GetPersistentId(), out string keepSpecies, out int keepSlot);
             SavesystemPatch.savedatapathreplacement = folder;
-            SaveSystem_SaveGame_MultiplayerPatch.WriteForced(plr.body);
-            if (!nextLayer && WorldGeneration.world != null)
-                StoreCurrentBiome(folder, WorldGeneration.world.biomeDepth);
-            if (!string.IsNullOrEmpty(keepSpecies))
-                StampSpecies(folder, keepSpecies, keepSlot);
-            if (plr.IsLocal)
-                CopyHostFlag(folder);
+            var native = SaveSystem_SaveGame_MultiplayerPatch.WriteForced(plr.body);
+            var final = CommitBody(folder, native, plr.body, root => {
+                if (!nextLayer && WorldGeneration.world != null) root["biome"] = WorldGeneration.world.biomeDepth;
+                if (!string.IsNullOrEmpty(keepSpecies)) {
+                    root["ggSpecies"] = keepSpecies;
+                    root["ggSpeciesSlot"] = keepSlot;
+                }
+            });
+            if (plr.IsLocal) AtomicCheckpoint.Write(SavesystemPatch.mpsavefolder, final, ValidateBody);
         } catch (Exception e) {
             log.error($"PlayerCheckpoint.WriteOne {plr}\n{e}");
 #if FULLGAME
@@ -203,8 +204,25 @@ public static class PlayerCheckpoint {
             camera.body = plr.body;
             SaveSystem_LoadGame_MultiplayerPatch.ForceLoad();
             // Vanilla can catch a failed item creation internally and continue.
-            if (_born.Count != ((JArray)saved["items"]).Count || _born.Any(item => item == null))
+            // Loading onto a live body can also create transient extra records
+            // (stock leaves a duplicate at the body, mods may recreate helpers).
+            // Require every saved record to have produced a live item, but let
+            // EndGearCapture reclaim extras instead of rejecting the whole slot.
+            int savedItemCount = ((JArray)saved["items"]).Count;
+            int recreatedItemCount = 0, nullItemCount = 0;
+            for (int i = 0; i < _born.Count; i++) {
+                if (_born[i] == null) nullItemCount++;
+                else recreatedItemCount++;
+            }
+            if (!RecreatedInventoryEnough(savedItemCount, recreatedItemCount)) {
+                string savedIds = string.Join(",", ((JArray)saved["items"]).Select(x => x?["id"]?.ToString() ?? "?").Take(40));
+                string recreatedIds = string.Join(",", _born.Select(x => x == null ? "null" : x.id).Take(40));
+                log.error($"[checkpoint] inventory incomplete saved={savedItemCount} recreated={recreatedItemCount} null={nullItemCount} savedIds=[{savedIds}] recreatedIds=[{recreatedIds}]");
                 throw new InvalidDataException("Checkpoint did not recreate every inventory record.");
+            }
+            if (recreatedItemCount > savedItemCount || nullItemCount > 0) {
+                log.warn($"[checkpoint] inventory extras tolerated saved={savedItemCount} recreated={recreatedItemCount} null={nullItemCount}; extra objects are reclaimed");
+            }
             RecipeProgress.RestoreBlueprintXp(saved, plr);
 
             committed = true;
@@ -379,12 +397,9 @@ public static class PlayerCheckpoint {
     }
 
     // the first-craft payout is per player. the stock recipe flags in the file are one global table.
-    internal static void StampCrafted(string folder, NetBody body) {
-        var path = Path.Combine(folder, "save.sv");
-        if (!File.Exists(path))
-            return;
-        try {
-            var root = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(path)));
+    internal static byte[] CommitBody(string folder, byte[] native, Body character, Action<JObject> amend) {
+        var root = JObject.Parse(SaveSystem.Unzip(native));
+        if (character != null && character.TryGetNetBody(out var body) && body != null && body.IsPlayer) {
             var crafted = body.RecipesHasCrafterBefore;
             if (crafted != null) {
                 var arr = new JArray();
@@ -396,13 +411,25 @@ public static class PlayerCheckpoint {
             if (intel != null)
                 root["sharedRecipeINT"] = JArray.FromObject(intel);
             RecipeProgress.StampBlueprintXp(root, body.plr);
-            File.WriteAllBytes(path, SaveSystem.Zip(root.ToString(Newtonsoft.Json.Formatting.None)));
-        } catch (Exception e) {
-            log.error($"PlayerCheckpoint.StampCrafted\n{e}");
 #if FULLGAME
-            if (checkedWrite) throw;
+            EndingFlow.StampSave(root, character);
 #endif
         }
+        amend?.Invoke(root);
+        byte[] bytes = SaveSystem.Zip(root.ToString(Newtonsoft.Json.Formatting.None));
+        AtomicCheckpoint.Write(folder, bytes, ValidateBody);
+        return bytes;
+    }
+
+    static void ValidateBody(string path) {
+#if FULLGAME
+        var root = SaveSlotStore.Check(path);
+#else
+        var root = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(path)));
+#endif
+        if (root["items"] is not JArray items || root["itemComponents"] is not JArray components ||
+            items.Count != components.Count || root["body"] is not JObject || root["limbs"] is not JArray)
+            throw new InvalidDataException("Incomplete player checkpoint.");
     }
 
     internal static void ReadCrafted(string folder) {
@@ -539,7 +566,7 @@ public static class PlayerCheckpoint {
             var root = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(path)));
             root["ggSpecies"] = species;
             root["ggSpeciesSlot"] = slot;
-            File.WriteAllBytes(path, SaveSystem.Zip(root.ToString(Newtonsoft.Json.Formatting.None)));
+            AtomicCheckpoint.Write(folder, SaveSystem.Zip(root.ToString(Newtonsoft.Json.Formatting.None)), ValidateBody);
         } catch (Exception e) {
             log.error($"PlayerCheckpoint.StampSpecies\n{e}");
 #if FULLGAME
@@ -568,20 +595,12 @@ public static class PlayerCheckpoint {
         return Path.Combine(SavesystemPatch.mpsavefolder, plr.GetPersistentId());
     }
 
-    static void CopyHostFlag(string folder) {
-        var from = Path.Combine(folder, "save.sv");
-        var to = Path.Combine(SavesystemPatch.mpsavefolder, "save.sv");
-        if (File.Exists(from))
-            File.Copy(from, to, true);
+#if FULLGAME
+    internal static void CaptureLayerState(Dictionary<string, object> dict, bool midlevel) {
+        if (midlevel) dict[TpDoors.SaveKey] = TpDoors.Capture();
+        if (EndingFlow.Active) dict["ENDING"] = EndingFlow.Capture();
     }
-
-    // SaveGame stores biomeDepth + 1. a mid-layer tick wants the layer they are standing on.
-    static void StoreCurrentBiome(string folder, int biomeDepth) {
-        var path = Path.Combine(folder, "save.sv");
-        var root = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(path)));
-        root["biome"] = biomeDepth;
-        File.WriteAllBytes(path, SaveSystem.Zip(root.ToString(Newtonsoft.Json.Formatting.None)));
-    }
+#endif
 
     public static void WriteRules(bool midlevel) {
         try {
@@ -624,7 +643,7 @@ public static class PlayerCheckpoint {
             var poses = PlayerPlacementCheckpoint.Capture();
             dict["PLRPOS"] = poses.ToDictionary(p => p.Key, p => (p.Value.x, p.Value.y));
             dict["PLRPOSE"] = poses;
-            if (EndingFlow.Active) dict["ENDING"] = EndingFlow.Capture();
+            CaptureLayerState(dict, midlevel);
 #endif
             var text = Newtonsoft.Json.JsonConvert.SerializeObject(dict, Newtonsoft.Json.Formatting.Indented);
             File.WriteAllText(Path.Combine(SavesystemPatch.mpsavefolder, SavesystemPatch.mpsaveheaderfile), text);
@@ -655,6 +674,11 @@ public static class PlayerCheckpoint {
             _born.Add(item);
     }
 
+    // Count only live recreated items. Extra/transient objects are handled by
+    // EndGearCapture; they must not make a valid checkpoint fail to load.
+    internal static bool RecreatedInventoryEnough(int savedCount, int recreatedCount) =>
+        recreatedCount >= savedCount;
+
     static void EndGearCapture(ScavPlayer plr, bool succeeded) {
         _capture = false;
         var captured = _born.ToArray();
@@ -668,7 +692,14 @@ public static class PlayerCheckpoint {
         string id = PersistentKey(plr);
         var list = new List<Item>(captured);
         if (id != null) _gear[id] = list;
-        Reclaim(plr.body, list, id);
+        // Deferred restore applies the saved root immediately after inventory.
+        // Publish overflow there once, before anyone can pick the loose item up.
+        Vector3? overflow = null;
+#if FULLGAME
+        if (DeferredPlayerSaveRestore.InProgress && PlayerPlacementCheckpoint.TryGetPose(id, out var pose))
+            overflow = new Vector2(pose.x, pose.y);
+#endif
+        Reclaim(plr.body, list, id, overflow);
     }
 
     internal static void ReclaimGear(ushort playerId) {
@@ -714,7 +745,7 @@ public static class PlayerCheckpoint {
         return parent.GetComponent<Container>() != null;
     }
 
-    static bool Reclaim(Body body, List<Item> list, string ownerKey) {
+    static bool Reclaim(Body body, List<Item> list, string ownerKey, Vector3? overflow = null) {
         if (body == null || list == null)
             return false;
         int moved = 0;
@@ -743,7 +774,7 @@ public static class PlayerCheckpoint {
             }
             try {
                 Transform before = item.transform.parent;
-                if (Seat(body, item) && item.transform.parent != before)
+                if (Seat(body, item, overflow) && item.transform.parent != before)
                     moved++;
                 list.RemoveAt(i); // A published, loose overflow item is immediately fair to pick up.
                 if (item.transform.parent == null)
@@ -794,7 +825,7 @@ public static class PlayerCheckpoint {
 
     // A body-root parent has no wire representation (it is published as ground).
     // If no seat exists, keep a real loose item at the body rather than a ghost.
-    static bool Seat(Body body, Item item) {
+    static bool Seat(Body body, Item item, Vector3? overflow) {
         if (item.Stats != null && item.Stats.wearable && TryWear(body, item))
             return true;
         if (TrySlot(body, item))
@@ -802,7 +833,7 @@ public static class PlayerCheckpoint {
         if (TryBag(body, item))
             return true;
         item.transform.SetParent(null);
-        item.transform.position = body.transform.position;
+        item.transform.position = overflow ?? body.transform.position;
         HeldSeat.Release(item);
         log.warn($"LOAD: no inventory seat for {item.id}; retained as a world item (freeSlots={FreeSlots(body)} onlyHoldInHands={item.Stats != null && item.Stats.onlyHoldInHands})");
         return false;

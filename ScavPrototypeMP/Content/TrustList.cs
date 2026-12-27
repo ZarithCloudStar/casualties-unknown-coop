@@ -132,7 +132,7 @@ internal static class TrustPermissions {
 
     static readonly Dictionary<ScavPlayer, Policy> received = new();
     static readonly List<(TrustAction Action, ConfigEntry<TrustAudience> Setting)> settings = new();
-    static ConfigEntry<bool> trustFriends, trustKnownPeople;
+    static ConfigEntry<bool> trustFriends;
     static Policy local, view;
     static object transport;
     static string published;
@@ -279,9 +279,8 @@ internal static class TrustPermissions {
         if (id != null && TrustList.Entries.TryGetValue(id, out var level))
             return level;
         if (Net.IsRunningSteam && actor.SteamId != 0 &&
-            ((trustKnownPeople?.Value == true && KnownPersons.IsSteamUserPrivileged(actor.SteamId)) ||
-             (trustFriends?.Value == true && !Net.IsDedicatedServer && KSteam.Loaded &&
-              SteamFriends.HasFriend(new CSteamID(actor.SteamId), EFriendFlags.k_EFriendFlagImmediate))))
+            (trustFriends?.Value == true && !Net.IsDedicatedServer && KSteam.Loaded &&
+              SteamFriends.HasFriend(new CSteamID(actor.SteamId), EFriendFlags.k_EFriendFlagImmediate)))
             return TrustLevel.Trusted;
         return TrustLevel.Neutral;
     }
@@ -435,8 +434,6 @@ internal static class TrustPermissions {
                 "Which players may perform this interaction on you. Explicitly untrusted players are always denied.")));
         trustFriends = Plugin.main.Config.Bind("Trust permissions", "TrustSteamFriends", true,
             "Treat Steam friends without an explicit trust entry as trusted.");
-        trustKnownPeople = Plugin.main.Config.Bind("Trust permissions", "TrustPrivilegedKnownPersons", false,
-            "Treat privileged KnownPersons without an explicit trust entry as trusted.");
         Multiplayer.RegisterCustomServerReceiver(Message, ReceivePolicy);
         Multiplayer.RegisterCustomClientReceiver(Message, reader => {
             if (Net.IsServer)

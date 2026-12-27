@@ -155,12 +155,12 @@ public static class PreRunScript_StartTutorial_MultiplayerPatch {
 public static class WorldGenerationGenerateBlockCirclePatch {
     public static bool doing_autoUpdateChunk = false;
 
-    public static bool Prefix(WorldGeneration __instance, Vector2 pos, int size, ushort block, float chance, float chanceEnd, bool autoUpdateChunk = false, bool force = false) {
+    public static void Prefix(bool autoUpdateChunk, out bool __state) {
+        __state = doing_autoUpdateChunk;
         doing_autoUpdateChunk = autoUpdateChunk;
-        return true;
     }
-    public static void Postfix(WorldGeneration __instance, Vector2 pos, int size, ushort block, float chance, float chanceEnd, bool autoUpdateChunk = false, bool force = false) {
-        doing_autoUpdateChunk = false;
+    public static void Finalizer(bool __state) {
+        doing_autoUpdateChunk = __state;
     }
 }
 
@@ -168,7 +168,7 @@ public static class WorldGenerationGenerateBlockCirclePatch {
 [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.DistributeMiniBarrels))]
 public static class WorldGeneration_DistributeMiniBarrels_WorldgenPatch {
     public static bool Prefix(WorldGeneration __instance) {
-        if (Multiplayer.IsNetworkActiveAndIsClient() || WorldMP.aaaaaaaaaaaaaaaaaaaaaaaaaaa != null) { // leave it up to server to generate this
+        if (Net.IsRunning && (Net.IsClient || WorldMP.aaaaaaaaaaaaaaaaaaaaaaaaaaa != null)) { // leave it up to server to generate this
             return false;
         }
         return true;
@@ -503,6 +503,7 @@ public static class WorldGeneration_ApplyLayerModifiers_MultiplayerPatch {
     public static bool Prefix(WorldGeneration __instance) {
         //if (WorldgenMP.current_instruction != null && WorldgenMP.current_instruction.apply_modifiers == false) {   return false;  }
 
+        if (!Net.IsRunning) return true;
         if (Net.IsClient) return false;
 #if FULLGAME
         if (SavedLayerModifier.TryRestore(__instance, WorldMP.aaaaaaaaaaaaaaaaaaaaaaaaaaa != null)) return false;
@@ -637,7 +638,8 @@ public static class WorldGeneration_FinishWorldGeneration_MultiplayerPatch {
 
 
     public static bool Prefix(WorldGeneration __instance, ref IEnumerator __result) {
-        __result = WorldMP.Patched_FinishWorldGeneration();
+        if (!Net.IsRunning) return true;
+        __result = WorldMP.ForSession(WorldMP.Patched_FinishWorldGeneration(), Net.EntityManager, __instance);
         return false;
     }
 }
@@ -654,7 +656,8 @@ public static class WorldGeneration_WorldPlacePlayer_MultiplayerPatch {
     }
 
     public static bool Prefix(WorldGeneration __instance, ref IEnumerator __result) {
-        __result = WorldMP.Patched_WorldPlacePlayer();
+        if (!Net.IsRunning) return true;
+        __result = WorldMP.ForSession(WorldMP.Patched_WorldPlacePlayer(), Net.EntityManager, __instance);
         return false;
     }
 }
@@ -823,7 +826,8 @@ public static class WorldGeneration_GenerateWorld_MultiplayerPatch {
     }
 
     public static bool Prefix(WorldGeneration __instance, ref IEnumerator __result) {
-        __result = WorldMP.Patched_GenerateWorld(__instance);
+        if (!Net.IsRunning) return true;
+        __result = WorldMP.ForSession(WorldMP.Patched_GenerateWorld(__instance), Net.EntityManager, __instance);
 #if FULLGAME
         if (LoadReconnect.HostLoading) __result = LoadReconnect.GuardHostLoad(__result);
 #endif

@@ -1052,20 +1052,7 @@ Net.Server_SendToClients(reliable ? DeliveryMethod.ReliableOrdered : DeliveryMet
 
 public void Server_Kick(string message = "Kicked.") {
 
-if (Net.TryGetSteamTransport(out TransportSteamworks _) && KnownPersons.IsSteamUserPrivileged(SteamId)) {
-// kick protection
-return;
-}
-
-try {
-if (body != null) {
-body.Body_DropAllItems();
-}
-} catch (Exception e) {
-
-}
-
-
+if (!Net.LiveServer || IsLocal) return;
 string msg = $"Kicked {playerName}";
 Chat.Server_ChatAnnouncement(msg);
 try {
@@ -1137,6 +1124,7 @@ log.warn($"Attempted to remind body state of {this} but theres no body.");
 }
 
 public void Server_TeleportCharacter(Vector2 pos) {
+if (!pos.IsFinite()) return;
 if (Util.IsInWorld()) {
 CreateCharacter();
 if (body == null || netBody == null) return;
@@ -1365,7 +1353,7 @@ arrow_spr.color = circle_spr.color;
 
 public void DestroyCharacterIfNoLocal() {
 if (body != null) {
-if (!Util.IsBodyLocal(body)) {
+if (!IsLocal && !Util.IsBodyLocal(body)) {
 if (body == InvButton_get_body_MultiplayerPatch.focused_body) {
 InvButton_get_body_MultiplayerPatch.focused_body = null;
 }
@@ -1374,7 +1362,6 @@ WoundView.view.body = PlayerCamera.main.body;
 }
 
 
-if (Net.IsServer) Server_DropAllInventory();
 
 ScavPlayer.BodyToPlayerDict.Remove(body);
 
@@ -1390,7 +1377,11 @@ void Test(ScavPlayer plr) {
 bool disconnectSaved;
 
 internal void SaveDisconnectState() {
-if (disconnectSaved) return;
+// Only Net.RemoveServerPlayer owns a normal departure, before LES reuses the id.
+if (disconnectSaved || !Net.LiveServer || IsLocal || playerId.id == 0 || body == null || Util.IsBodyLocal(body)) return;
+#if FULLGAME
+if (QuietLoadDeparture || LobbyHostTransfer.Busy) return;
+#endif
 disconnectSaved = true;
 try {
 // Only the host decides whether a departing player's inventory is stored or dropped.
@@ -1411,6 +1402,9 @@ ServerMain.Server_LastPlayerStates[id] = saved;
 if (hadPrevious && previous.invholder != null && previous.invholder != saved.invholder)
     previous.Discard();
 }
+// Only the explicit remote departure may drop gear. Do not drop the
+// retained items again when Unity destroys the old player later.
+if (Util.IsInWorld() && !Multiplayer.rules.SavePlayerInventory) Server_DropAllInventory();
 } catch (Exception e) {
 log.error($"{nameof(ScavPlayer)}.{nameof(SaveDisconnectState)}: saving plr state: " + e.ToString());
 } finally {
@@ -1428,7 +1422,6 @@ public void OnDestroy() {
 #if FULLGAME
 JoinSpawnProtection.Cancel(this);
 #endif
-SaveDisconnectState();
 
 if (ScavPlayer.ClientIdToPlayerDict.TryGetValue(this.playerId, out ScavPlayer currentPlayer) &&
 ReferenceEquals(currentPlayer, this)) {

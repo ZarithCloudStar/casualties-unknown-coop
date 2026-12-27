@@ -38,12 +38,7 @@ static readonly HashSet<ulong> PLAYTESTERS = new();
 
 
 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-public static bool IsSteamUserPrivileged(ulong user) {
-return user == 0x110000112B2FDCD
-|| user == 0x11000011CB9B7BE
-|| user == 0x1100001345D812E
-;
-}
+public static bool IsSteamUserPrivileged(ulong user) => false; // Binary compatibility only.
 [MethodImpl(MethodImplOptions.AggressiveInlining)]
 public static bool IsSteamUserMPDev(ulong user) {
 return
@@ -84,9 +79,7 @@ return false;
 if (STARS.Contains(plr.SteamId)) {
 return true;
 }
-if (IsSteamUserPrivileged(plr.SteamId)) {
-return true;
-}
+if (IsSteamUserMPDev(plr.SteamId)) return true;
 return false;
 }
 
@@ -151,9 +144,14 @@ inputStream.ReadByte();
 inputStream.ReadByte();
 
 using (var decompressor = new DeflateStream(inputStream, CompressionMode.Decompress))
-using (var reader = new StreamReader(decompressor)) {
-
-string result = reader.ReadToEnd();
+using (var output = new MemoryStream()) {
+var buffer = new byte[8192];
+int count;
+while ((count = decompressor.Read(buffer, 0, buffer.Length)) > 0) {
+    if (output.Length + count > 32 * 1024 * 1024) throw new InvalidDataException("Credits file too large.");
+    output.Write(buffer, 0, count);
+}
+string result = System.Text.Encoding.UTF8.GetString(output.ToArray());
 try {
 CreditsData = JsonConvert.DeserializeObject<CreditsDataParsed>(result);
 

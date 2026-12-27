@@ -720,8 +720,10 @@ return building_dmg;
 
     // A validated client swing can miss the host-side Body.Attack rerun because
     // the victim/limb already moved. Award the vanilla physical-swing XP only
-    // when that rerun did not already add it. Host-local swings are excluded:
-    // their own Body.Attack already awarded it.
+    // when that rerun did not already add it. Host-local swings normally award
+    // through Body.Attack; the caller passes their pre-swing XP because a
+    // validated world hit can exit the native loop before vanilla marks the hit
+    // and reaches the STR/300 award.
     internal static void AwardValidatedPhysicalSwingXp(Body attacker, float damage, float expBefore, bool allowLocal = false) {
         if (attacker == null || attacker.skills == null || damage <= 0f || (Util.IsBodyLocal(attacker) && !allowLocal))
             return;
@@ -748,6 +750,7 @@ return building_dmg;
     // Host sends are synchronous. The receiver reports a confirmed world hit to
     // the original swing, so its tool delegate can spend condition exactly once.
     static _MyAttackState hostWorldSwing;
+    static _MyAttackState hostLocalSwing;
     static Skills swingSkills;
 
     // The validated swing already has an award path on the host.
@@ -765,6 +768,7 @@ return building_dmg;
         public AttackInfo atk;
         public Body body;
         public float atkpwr;
+        public float expSTRBefore;
         public bool confirmedReplayHit;
         public bool confirmedWorldHit;
         public Skills previousSwingSkills;
@@ -1079,6 +1083,7 @@ return building_dmg;
             atk = atk,
             atkpwr = CalculateAttackPower(__instance, LastAttackInfo),
             body = __instance,
+            expSTRBefore = __instance.skills != null ? __instance.skills.expSTR : 0f,
             confirmedReplayHit = Net.IsServer && hostRerunConfirmedHit && hostRerunAttacker == __instance,
         };// only possible thing to change that i dont really want for remote peers
 
@@ -1266,11 +1271,14 @@ return building_dmg;
                             EvidenceBag.Line("hit send " + EvidenceBag.Side() + " victim=" + victim_netid + " " + EvidenceBag.Building(_LastHitBuilding));
 
                         var previousWorldSwing = hostWorldSwing;
+                        var previousHostLocalSwing = hostLocalSwing;
                         if (Net.IsServer && worldHit) hostWorldSwing = __state;
+                        if (Net.IsServer) hostLocalSwing = __state;
                         try {
                             Net.Client_Send(DeliveryMethod.ReliableUnordered, writer);
                         } finally {
                             hostWorldSwing = previousWorldSwing;
+                            hostLocalSwing = previousHostLocalSwing;
                         }
                         // Clients take structural tool condition from the host.
                         // Terrain hit effects still run immediately in vanilla.
@@ -1498,6 +1506,8 @@ return building_dmg;
 #endif
 
             float xpBefore = plr.body != null && plr.body.skills != null ? plr.body.skills.expSTR : 0f;
+            bool localSwing = pb.IsLocal && hostLocalSwing != null && hostLocalSwing.body == plr.body;
+            float localSwingXpBefore = localSwing ? hostLocalSwing.expSTRBefore : xpBefore;
             if (pb.IsLocal && hostWorldSwing?.body == plr.body) {
                 // The original host swing already used stamina and played its
                 // animation. Its delegate will consume condition on return.
@@ -1532,8 +1542,11 @@ return building_dmg;
             // host-side validation rerun can miss a moving/desynced target even
             // though the PVP/building/animal hit was already accepted above, so
             // clients otherwise lose that XP when their health state is synced.
+            // Host-local world hits also need this path: the world-hit bailout
+            // skips vanilla's hit flag, and the pre-swing check prevents a
+            // second award when vanilla did award normally.
             if (didhitconfirmed && atkinfo.physicalSwing)
-                AwardValidatedPhysicalSwingXp(plr.body, xpDamage, xpBefore, pvpValidated);
+                AwardValidatedPhysicalSwingXp(plr.body, xpDamage, localSwingXpBefore, pvpValidated || localSwing);
 
             if (!LastAttackResult && // if the flag wasnt true
                 didhitconfirmed// if friendly fire or building damage validated and occured
@@ -1753,11 +1766,11 @@ return;
 }
 
 if (ScavPlayer.GetDistanceToNearestLivingPlayer(transform.position).Item1 is var plr && plr != null) {
-pbody = plr.netBody;
+body = plr.body;
 return;
 }
 
-body = PlayerCamera.main.body;
+body = PlayerCamera.main != null ? PlayerCamera.main.body : null;
 }
 
 // run every 0.1 secs
@@ -2002,19 +2015,12 @@ if (__state == null) {
 GunScript_Update_MultiplayerPatch.current_executing_gun = __instance;
 }
 
+if (__instance == null) return;
 var gst = __instance.GetOrAddComponent<TrackerGunScript>();
-
-var shotsPerFire = __instance.shotsPerFire;
-var body = PlayerCamera.main.body;
 if (gst != null) {
 if (!gst.replayingShot) gst.ScanForBody();
-body = gst.body;
-shotsPerFire = gst.shotsPerFire;
-
-gst.ApplyRecoil();
+if (gst.body != null) gst.ApplyRecoil();
 }
-var npc = body.GetNetBody();
-var islocal = Util.IsBodyLocal(body);
 
 }
 static void Postfix(GunScript __instance, bool suicide, ref GunScript __state) {
@@ -2030,33 +2036,53 @@ GunScript_Update_MultiplayerPatch.current_executing_gun = __state;
 
 
 static void _GunFirePostfix_CheckForHitsAndTellServer(GunScript gun, bool suicide) {
-
+if (gun == null || gun.barrel == null) return;
 var gst = gun.GetOrAddComponent<TrackerGunScript>();
+if (gst == null) return;
 
 var shotsPerFire = gun.shotsPerFire;
-var body = PlayerCamera.main.body;
+var body = PlayerCamera.main != null ? PlayerCamera.main.body : null;
 if (gst != null) {
 if (!gst.replayingShot) gst.ScanForBody();
 body = gst.body;
 shotsPerFire = gst.shotsPerFire;
 }
+
+if (!Net.IsRunning) {
+Body spBody = body ?? (PlayerCamera.main != null ? PlayerCamera.main.body : null);
+if (spBody == null || gun.barrel == null) return;
+float spRightOrLeft = spBody.isRight ? 1f : -1f;
+for (int i = 0; i < shotsPerFire; i++) {
+TurretScript.Shoot(new FireInfo {
+pos = suicide ? spBody.transform.position : gun.barrel.position,
+dir = (((Vector2)gun.transform.right) + RollVerticalSpread(gun)) * spRightOrLeft,
+doTinnitus = false,
+ignoreBody = !suicide,
+structureDamage = gun.structureDamage,
+animalDamage = gun.animalDamage,
+forceHead = suicide
+});
+}
+return;
+}
+
+if (body == null) return;
 var npc = body.GetNetBody();
 var islocal = !gst.replayingShot && Util.IsBodyLocal(body);
 
 List<SyncInfo> hitBuildings = new(); // Dynamic buildings and explicitly host-owned combat targets.
 List<Limb> hitLimbs = new();
 
-
+float rightorleft = (body.isRight ? 1f : (-1f));
+try {
 if (!islocal && !suicide) {
 TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = true;
 }
 
-
 //OG: GunScript.Fire  V5t4
-float rightorleft = (body.isRight ? 1f : (-1f));
 for (int i = 0; i < shotsPerFire; i++) {
 TurretScript_Shoot_MultiplayerPatch.LastActiveShooterIsSuicide = suicide;
-TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = body.GetNetBody();
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = npc;
 TurretScript_Shoot_MultiplayerPatch.LastActiveShooterGun = gst;
 
 if (gst.override_shoot_trajectory) {
@@ -2086,6 +2112,12 @@ forceHead = false // suicide is handled differently here
 
 hitBuildings.AddRange(TurretScript_Shoot_MultiplayerPatch.JustHitBuildings);
 hitLimbs.AddRange(TurretScript_Shoot_MultiplayerPatch.JustHitLimbs);
+}
+} finally {
+TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = false;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooterIsSuicide = false;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooter = null;
+TurretScript_Shoot_MultiplayerPatch.LastActiveShooterGun = null;
 }
 
 hitLimbs = Util.LimitMaxRepeats(hitLimbs, Math.Min(gst.shotsPerFire, MAX_HITS_PER_LIMB_AT_ONCE)); // limit it so the server wouldnt get mad
@@ -2173,7 +2205,7 @@ GunChamberReplication.SendShot(gunInfo, gun, writer, prediction);
 
 if (suicide && Net.IsServer) {
 // if head wasnt hit, force hit it (this indeed does happen)
-if (!hitLimbs.Contains(npc.head)) {
+if (npc != null && !hitLimbs.Contains(npc.head)) {
 //log.l($"suicide gunshot didnt hit the head lol, forcing it. ");
 
 TurretScript_Shoot_MultiplayerPatch.Stolen_ShootApplyDamageLimb(npc.head, gst, false);
@@ -2181,11 +2213,6 @@ TurretScript_Shoot_MultiplayerPatch.Stolen_ShootApplyDamageLimb(npc.head, gst, f
 }
 
 }
-
-
-
-
-TurretScript_Shoot_MultiplayerPatch.HitOnlyStatic = false;
 
 }
 
@@ -2476,9 +2503,13 @@ return false;
 
 // returns false to damage the body
 public static bool Shoot_DidHitABody(RaycastHit2D hit2D) {
-if (!Net.IsRunning) return false;
-if (SuppressBodyDamage) return true;
-
+if (!Net.IsRunning) {
+return LastActiveShooterGun != null && !LastActiveShooterIsSuicide;
+}
+if (SuppressBodyDamage || hit2D.collider == null) return true;
+// Unity destroyed objects compare equal to null. A destroyed gun must
+// not turn a player shot into an unowned turret hit.
+if (!ReferenceEquals(LastActiveShooterGun, null) && LastActiveShooterGun == null) return true;
 
 var limb = hit2D.collider.GetComponent<Limb>();
 var body = hit2D.collider.GetComponent<Body>();
@@ -2489,11 +2520,23 @@ return true; // the og code is not gona get triggered anyway
 } else {
 body = limb.body;
 }
-limb = body.GetClosestLimb(hit2D.point); // original code does it like that, i do the same because it brings very specific results
+if (body == null || body.limbs == null || body.limbs.Count() == 0) return true;
+limb = body.GetClosestLimb(hit2D.point);
+if (limb == null) return true;
 
 #if DEBUG
 log.l($"Shoot_DidHitABody limb: {limb}  rayhit:{hit2D.collider.name}");
 #endif
+if (LastActiveShooter != null || LastActiveShooterGun != null) {
+Body shooterBody = (LastActiveShooter != null ? LastActiveShooter.body : null)
+    ?? (LastActiveShooterGun != null ? LastActiveShooterGun.body : null);
+if (!LastActiveShooterIsSuicide && shooterBody != null && body == shooterBody) {
+return true; // a non-suicide gun shot must never hit its own shooter
+}
+if (LastActiveShooter == null) {
+return !(LastActiveShooterIsSuicide && shooterBody != null && body == shooterBody);
+}
+}
 if (LastActiveShooter == null) { // a turret is the shooter
 #if FULLGAME
 if (EndingGuardSync.ServerShotHit(body)) return false;

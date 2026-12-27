@@ -30,7 +30,7 @@ internal static class SlowStamp
 
 	internal static void Tick()
 	{
-		if (Jobs.Count == 0 || !Net.IsServer)
+		if (Jobs.Count == 0 || !Net.LiveServer)
 			return;
 		if (_wait > 0f)
 		{

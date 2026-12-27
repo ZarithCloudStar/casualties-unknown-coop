@@ -62,6 +62,12 @@ internal static class WorldSnapshotTransfer {
     static int nextKey = 60000;
 
     internal static object Session => Net.IsServer ? (object)Net.ServerEntityManager : Net.ClientEntityManager;
+    internal static void EndSession() {
+        Reset(false);
+        session = null;
+        Token = digest = null;
+        clientAbortFrame = -1;
+    }
     internal static void Reset(bool snapshot, string token = null) {
         SnapshotMode = snapshot; Token = token ?? Guid.NewGuid().ToString("N");
         awaitingMode = false;
@@ -155,6 +161,7 @@ internal static class WorldSnapshotTransfer {
     }
     internal static bool SpawnAllowed(knetid id) => !Failed && (!SnapshotMode || (Applied && acknowledged.TryGetValue(id, out var token) && token == Token));
     internal static void Fail(string reason) {
+        if (!Net.IsRunning || Net.ShuttingDown) return;
         SessionLog.Event("WORLD SNAPSHOT FAILED", reason);
         if (Failed) return;
         Failed = true; Applying = false; incoming = null; received = null;
@@ -195,6 +202,7 @@ internal static class WorldSnapshotTransfer {
         if (compressed == null || compressed.Length == 0 || compressed.Length > MaxBytes) throw new InvalidDataException("Missing/oversized terrain snapshot.");
         using var input = new MemoryStream(compressed);
         using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        if (cells <= 0 || cells > MaxBytes) throw new InvalidDataException("Invalid terrain size.");
         var bytes = new byte[cells]; int count = 0, n;
         while (count < cells && (n = gzip.Read(bytes, count, cells - count)) > 0) count += n;
         if (count != cells || gzip.ReadByte() != -1) throw new InvalidDataException("Terrain snapshot length mismatch.");
@@ -206,25 +214,36 @@ internal static class WorldSnapshotTransfer {
         var tiles = Inflate(parts[0], cells); var fluids = Inflate(parts[1], cells);
         if (tiles.Any(t => t >= world.tiles.Length)) throw new InvalidDataException("Unknown terrain tile template.");
         if (fluids.Any(f => !FluidManager.WorldFluidToLiquidID.ContainsKey(f))) throw new InvalidDataException("Unknown world fluid template.");
-        WorldObjectSnapshot.PreflightRestore(parts[2]);
+        var doc = WorldObjectSnapshot.PreflightRestore(parts[2]);
         if (Net.IsClient) {
-            var doc = WorldObjectSnapshotData.Decode(parts[2], world.biomeDepth, world.width, world.height, WoundView.view.cInfo[2]);
             var keys = doc.objects.Select(o => o.networkKey).Concat(doc.backgrounds.Select(b => b.networkKey)).ToArray();
             if (doc.version != 3 || keys.Any(k => k == 0) || keys.Distinct().Count() != keys.Length)
                 throw new InvalidDataException("WS1 requires a complete v3 checkpoint with unique entity identities.");
         }
     }
-    internal static void RefreshForLateJoin() {
-        if (!SnapshotMode || !Applied || !Util.IsWorldGenerated()) return;
-        published = new[] { SavesystemPatch.SerializeWorldBlocks(), SavesystemPatch.SerializeWorldFluids(), WorldObjectSnapshot.Serialize() };
-        Preflight(published);
+    internal static void RejectJoin(knetid id, string reason) {
+        if (!Net.LiveServer || Recipient(id) == null || acknowledged.ContainsKey(id)) return;
+        rejected.Add(id);
+        sending.Remove(id);
+        expectedAck.Remove(id);
+        SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: denied client={id}: {reason}", true);
+        try { AbortPeer(id, reason); }
+        catch (Exception ex) { log.warn("Could not notify snapshot recipient: " + ex.Message); }
+    }
+
+    internal static byte[] RefreshForLateJoin() {
+        if (!SnapshotMode || !Applied || !Util.IsWorldGenerated()) return null;
+        var candidate = new[] { SavesystemPatch.SerializeWorldBlocks(), SavesystemPatch.SerializeWorldFluids(), WorldObjectSnapshot.Serialize() };
+        Preflight(candidate);
+        var packed = Pack(candidate);
 #if TESTING
-        WorldCheckpointRegression.RecordApplied(published);
+        WorldCheckpointRegression.RecordApplied(candidate);
 #endif
         // Newly created gameplay objects also need their fresh key in LES.
         foreach (var pair in NetObjectRegistry.SyncRegistry.ToArray())
             if (pair.Key != null && pair.Value != null && !pair.Value.IsDestroyed) pair.Value.WriteObjectIntoPacket();
-        SessionLogGame.WorldSnapshot("WORLD-SNAPSHOT: refreshed live checkpoint for late join");
+        published = candidate;
+        return packed;
     }
     internal static void Publish() {
         // The staged records now carry stable IDs; recapture normalises v2 -> v3
@@ -237,36 +256,50 @@ internal static class WorldSnapshotTransfer {
         SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: publish token={Token} tiles={published[0].Length} fluids={published[1].Length} objects={published[2].Length} before WorldPlacePlayer");
         foreach (var id in ServerMain.AllClientIdsExceptHost) Send(id);
     }
-    internal static void Send(knetid id) {
+    internal static void Send(knetid id, byte[] packed = null) {
         SessionLog.Event("WORLD SNAPSHOT SEND BEGIN", $"client={id} token={Token}");
         var recipient = Recipient(id);
-        if (published == null || Failed || recipient == null || !sending.Add(id)) return;
-        rejected.Remove(id);
-        acknowledged.Remove(id);
-        Util.StartCoroutine(SendFragments(id, Token, published, Session, recipient));
+        if (published == null || Failed || recipient == null || rejected.Contains(id) ||
+            acknowledged.ContainsKey(id) || !sending.Add(id)) return;
+        Util.StartCoroutine(GuardSend(id, Token, recipient, SendFragments(id, Token, published, Session, recipient, packed)));
+    }
+    static IEnumerator GuardSend(knetid id, string token, LiteEntitySystem.NetPlayer recipient, IEnumerator send) {
+        while (Net.LiveServer && !Failed && token == Token && ReferenceEquals(Recipient(id), recipient) && !rejected.Contains(id)) {
+            bool more;
+            try { more = send.MoveNext(); }
+            catch (Exception ex) { RejectJoin(id, ex.Message); yield break; }
+            if (!more) yield break;
+            yield return send.Current;
+        }
+        if (token == Token && ReferenceEquals(Recipient(id), recipient)) {
+            sending.Remove(id);
+            expectedAck.Remove(id);
+        }
     }
     static byte[] Pack(byte[][] parts) {
-        using var stream = new MemoryStream(); using var w = new BinaryWriter(stream);
+        long length = parts.Sum(p => 4L + p.Length);
+        if (length > MaxBytes) throw new InvalidDataException("Checkpoint transfer too large.");
+        using var stream = new MemoryStream((int)length); using var w = new BinaryWriter(stream);
         foreach (var p in parts) { w.Write(p.Length); w.Write(p); }
-        if (stream.Length > MaxBytes) throw new InvalidDataException("Checkpoint transfer too large.");
-        return stream.ToArray();
+        return stream.GetBuffer();
     }
-    static IEnumerator SendFragments(knetid id, string token, byte[][] parts, object owner, LiteEntitySystem.NetPlayer recipient) {
-        byte[] bytes = null;
+    static IEnumerator SendFragments(knetid id, string token, byte[][] parts, object owner, LiteEntitySystem.NetPlayer recipient, byte[] bytes) {
 #if TESTING
         string fault = WorldCheckpointRegression.Enabled ? WorldCheckpointRegression.Fault : "";
         if (fault == "template") {
+            bytes = null;
             var worldForFault = WorldGeneration.world;
             var doc = WorldObjectSnapshotData.Decode(parts[2], worldForFault.biomeDepth, worldForFault.width, worldForFault.height, WoundView.view.cInfo[2]);
             doc.backgrounds[0].template = "KMPSR_SNAP:MissingWireTemplate|0";
             parts = new[] { parts[0], parts[1], WorldObjectSnapshotData.Encode(doc) };
         }
 #endif
-        try { bytes = Pack(parts); } catch (Exception ex) { Fail(ex.Message); }
-        if (bytes == null) yield break;
+        bytes ??= Pack(parts);
         int chunks = (bytes.Length + FragmentBytes - 1) / FragmentBytes;
         expectedAck[id] = Hash(bytes);
         var world = WorldGeneration.world;
+        var window = new BulkSendWindow(BulkSendWindow.SnapshotBurst);
+        while (!window.Ready(id)) yield return null;
         var w = Net.CreateWriter(NetmsgId.CLIENT_WorldSnapshot);
         int protocol = Protocol;
 #if TESTING
@@ -279,8 +312,8 @@ internal static class WorldSnapshotTransfer {
         if (fault == "timeout") yield break;
         if (fault == "checksum") bytes[bytes.Length - 1] ^= 1;
 #endif
-        float start = Time.realtimeSinceStartup;
         for (int i = 0; i < chunks; i++) {
+            while (!window.Ready(id)) yield return null;
             if (!Net.IsServer || !ReferenceEquals(owner, Session) || Token != token || Failed || world != WorldGeneration.world || !ReferenceEquals(Recipient(id), recipient)) yield break;
             w = Net.CreateWriter(NetmsgId.CLIENT_WorldSnapshot);
             int index = i;
@@ -292,13 +325,14 @@ internal static class WorldSnapshotTransfer {
             int length = Math.Min(FragmentBytes, bytes.Length - i * FragmentBytes);
             w.Put(length); w.Put(bytes, i * FragmentBytes, length);
             Net.Server_SendTo(DeliveryMethod.ReliableOrdered, w, id);
-            if (i % 16 == 15) yield return null;
         }
+        while (!window.Ready(id)) yield return null;
         if (Token != token || !ReferenceEquals(owner, Session) || !ReferenceEquals(Recipient(id), recipient) ||
             Failed || !expectedAck.TryGetValue(id, out var hash)) yield break;
         w = Net.CreateWriter(NetmsgId.CLIENT_WorldSnapshot); w.Put((byte)2); w.Put(token); w.Put(chunks); w.Put(hash);
         Net.Server_SendTo(DeliveryMethod.ReliableOrdered, w, id);
-        SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: sent client={id} token={token} bytes={bytes.Length} chunks={chunks} sha256={Hash(bytes)}");
+        float start = Time.realtimeSinceStartup;
+        SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: sent client={id} token={token} bytes={bytes.Length} chunks={chunks} sha256={hash}");
         while (Net.IsServer && ReferenceEquals(owner, Session) && Token == token && !acknowledged.ContainsKey(id) && !rejected.Contains(id) &&
             ReferenceEquals(Recipient(id), recipient) && Time.realtimeSinceStartup - start < Timeout) yield return null;
         if (Token != token || !ReferenceEquals(owner, Session) || !ReferenceEquals(Recipient(id), recipient)) yield break;
@@ -306,12 +340,12 @@ internal static class WorldSnapshotTransfer {
         expectedAck.Remove(id);
         if (Net.IsServer && Token == token && !acknowledged.ContainsKey(id) && !rejected.Contains(id) && ServerMain.AllClientIdsExceptHost.Contains(id)) {
             SessionLogGame.WorldSnapshot($"WORLD-SNAPSHOT: client={id} apply ACK timeout; spawn denied", true);
-            AbortPeer(id, "Checkpoint apply ACK timeout / 快照应用确认超时，未允许出生。");
+            RejectJoin(id, "Checkpoint apply ACK timeout / 快照应用确认超时，未允许出生。");
         }
     }
     [ClientReceiver((byte)NetmsgId.CLIENT_WorldSnapshot)]
     static void Receive(knetid _, NetDataReader r) {
-        if (!Net.IsClient || Failed) return;
+        if (!Net.IsRunning || !Net.IsClient || Failed) return;
         try {
             byte op = r.GetByte();
             if (op == 3) {
@@ -376,11 +410,12 @@ internal static class WorldSnapshotTransfer {
             }
         } catch (Exception ex) {
             SessionLogGame.WorldSnapshot("WORLD-SNAPSHOT: invalid client ACK: " + ex.Message, true);
-            AbortPeer(id, ex.Message);
+            RejectJoin(id, ex.Message);
         }
     }
     static bool CurrentLoad(WorldGeneration world, object owner, string token) =>
-        Net.IsClient && world != null && world == WorldGeneration.world && ReferenceEquals(owner, Session) && token == Token;
+        Net.IsRunning && Net.IsClient && SnapshotMode && owner != null && !string.IsNullOrEmpty(token) &&
+        world != null && world == WorldGeneration.world && ReferenceEquals(owner, Session) && token == Token;
 
     static void ClientPhase(string phase) {
         loadingPhase = phase; phaseStarted = Time.realtimeSinceStartup; nextLoadingText = 0;
@@ -403,7 +438,7 @@ internal static class WorldSnapshotTransfer {
 #if TESTING
         if (receiving && incoming != null && WorldCheckpointRegression.Enabled && WorldCheckpointRegression.Fault == "timeout") timeout = 3;
 #endif
-        if (stalled > timeout || now - began > Timeout * 3) {
+        if (stalled > timeout || now - began > BulkSendWindow.TotalSeconds + Timeout) {
             Fail($"快照加载超时 / Checkpoint timeout: phase={loadingPhase}, stalled={stalled:F0}s, received={offset}/{expectedBytes} bytes. 请重新连接重试。");
             return;
         }
@@ -492,7 +527,9 @@ internal static class WorldSnapshotTransfer {
     }
     internal static IEnumerator Restore(byte[][] parts) {
         var owner = Session;
+        var token = Token;
         var world = WorldGeneration.world;
+        if (!Net.IsRunning || owner == null || !SnapshotMode) yield break;
         bool valid = false;
         try { Preflight(parts); valid = true; } catch (Exception ex) { Fail(ex.Message); }
         if (!valid) yield break;
@@ -511,8 +548,8 @@ internal static class WorldSnapshotTransfer {
             try { more = finish.MoveNext(); if (more) current = finish.Current; } catch (Exception ex) { Fail(ex.Message); }
             if (Failed || !more) break;
             yield return current;
+            if (!Net.IsRunning || !ReferenceEquals(owner, Session) || token != Token || world != WorldGeneration.world) yield break;
         }
-        if (!ReferenceEquals(owner, Session) || world != WorldGeneration.world) Fail("World/session changed during checkpoint application.");
         if (!Failed) {
             // Start callbacks/prediction can edit fluid even while a world is
             // generating. The application barrier includes their initial frame.
@@ -524,7 +561,7 @@ internal static class WorldSnapshotTransfer {
 [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.WorldPlaceEntities))]
 internal static class CheckpointSkipEntityPlacement {
     static bool Prefix(ref IEnumerator __result) {
-        if (!WorldSnapshotTransfer.SnapshotMode || WorldSnapshotTransfer.BaselineEntities) return true;
+        if (!Net.IsRunning || !WorldSnapshotTransfer.SnapshotMode || WorldSnapshotTransfer.BaselineEntities) return true;
         __result = Empty(); return false;
     }
     static IEnumerator Empty() { yield break; }

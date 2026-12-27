@@ -6,6 +6,7 @@ using HarmonyLib;
 using LiteEntitySystem;
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -219,7 +220,20 @@ internal static class RPCManager_Initialize_MultiplayerPatch {
     }
     internal static Timestamps rpcStartTime = Timestamps.Now;
 
+    // Discord's IPC thread only enqueues work. Replacing the queue invalidates
+    // pending invites and any open prompt belonging to the previous session.
+    static volatile ConcurrentQueue<Action> pending = new();
+
+    internal static void DispatchEvents() {
+        var queue = pending;
+        while (queue == pending && !MultiplayerQuit.Quitting && queue.TryDequeue(out var action)) {
+            try { action(); }
+            catch (Exception e) { log.error(e); }
+        }
+    }
+
     public static void QuickReset() {
+        pending = new();
         try {
             if (RPCManager.instance != null && RPCManager.instance.client != null) {
                 RPCManager.instance.client.ClearPresence();
@@ -239,13 +253,19 @@ internal static class RPCManager_Initialize_MultiplayerPatch {
 
     static bool Prefix(RPCManager __instance, ref unusedStateData __state) {
         rpcStartTime = Timestamps.Now;
-        __instance.client = new DiscordRpcClient("1506330530394804254");
+        var client = __instance.client = new DiscordRpcClient("1506330530394804254");
+        bool Current() => __instance != null && __instance == RPCManager.instance &&
+            __instance.client == client && !client.IsDisposed && !MultiplayerQuit.Quitting;
+        void Post(Action action) => pending.Enqueue(() => {
+            if (Current()) action();
+        });
 
         __instance.client.RegisterUriScheme();
 
         // https://lachee.github.io/discord-rpc-csharp/articles/features/joining.html?q=join 
         __instance.client.Subscribe(DiscordRPC.EventType.JoinRequest);
-        __instance.client.OnJoinRequested += async (sender, args) => {
+        __instance.client.OnJoinRequested += (sender, args) => Post(() => {
+            var session = pending;
 
 #if TESTING
             log.l($"DiscordRPC: OnJoinRequested called - user:{args.User}");
@@ -283,54 +303,49 @@ internal static class RPCManager_Initialize_MultiplayerPatch {
                     },
                 };
 
-                await UIChoicePrompt.DoPromptAsync(prompt);
-
-                if (prompt.chosenchoice == 0) {
-                    __instance.client.Respond(args, true);
-                } else {
-                    __instance.client.Respond(args, false);
+                IEnumerator RespondAfterPrompt() {
+                    yield return UIChoicePrompt.DoPromptCoroutine(prompt);
+                    if (session == pending && Current() && Net.IsRunning && Net.IsServer)
+                        client.Respond(args, prompt.chosenchoice == 0);
                 }
+                Util.StartCoroutine(RespondAfterPrompt());
 
             } else {
 #if TESTING
                 log.error("RECEIVED ASK TO JOIN AS A CLIENT??? SHOULDN'T HAPPEN!!!");
 #endif
-                __instance.client.Respond(args, false);
+                client.Respond(args, false);
             }
-        };
+        });
         __instance.client.Subscribe(DiscordRPC.EventType.Join);
-        __instance.client.OnJoin += (sender, e) => {
+        __instance.client.OnJoin += (sender, e) => Post(() => {
 #if TESTING
             log.l($"DiscordRPC: OnJoin called - Secret: {e.Secret}");
 #else
             log.l($"DiscordRPC: OnJoin called ");
 #endif
-            if (!Multiplayer.IsNetworkActiveOrIsInGame()) {
-                var splits = e.Secret.Split(':');
-                Multiplayer.CLIENT_JOIN_SECRET = splits[1];
-                TransportSteamworks.OnWantToJoinLobby(ulong.Parse(splits[0]));
-            }
-            // else maybe show an alert?
-        };
+            if (Multiplayer.IsNetworkActiveOrIsInGame() || Net.ShuttingDown) return;
+#if FULLGAME
+            if (LoadReconnect.Waiting || SteamLobbyRecovery.Waiting) return;
+#endif
+            var splits = e.Secret?.Split(':');
+            if (splits == null || splits.Length != 2 || !ulong.TryParse(splits[0], out var lobby)) return;
+            Multiplayer.CLIENT_JOIN_SECRET = splits[1];
+            TransportSteamworks.OnWantToJoinLobby(lobby);
+        });
 
 
-        __instance.client.OnReady += delegate (object sender, ReadyMessage e) {
+        __instance.client.OnReady += (sender, e) => Post(() => {
             if (log.verbose) log.l($"Discord RPC Ready: {RPCManager_Initialize_MultiplayerPatch.BetterDiscordUserToString(e.User)}");
-        };
+        });
 #if !RELEASE
         __instance.client.Logger = new ConsoleLogger {
             Level = LogLevel.Warning
         };
-        __instance.client.OnError += delegate (object sender, ErrorMessage e) {
-            log.error("Discord RPC Error: " + e.Message);
-        };
-        __instance.client.OnConnectionFailed += delegate (object sender, ConnectionFailedMessage e) {
-            log.error("Discord RPC OnConnectionFailed: " + e);
-        };
+        __instance.client.OnError += (sender, e) => Post(() => log.error("Discord RPC Error: " + e.Message));
+        __instance.client.OnConnectionFailed += (sender, e) => Post(() => log.error("Discord RPC OnConnectionFailed: " + e));
 #else
-        __instance.client.OnError += delegate (object sender, ErrorMessage e) {
-            Debug.LogError("Discord RPC Error: " + e.Message);
-        };
+        __instance.client.OnError += (sender, e) => Post(() => Debug.LogError("Discord RPC Error: " + e.Message));
 #endif
         var res = __instance.client.Initialize();
         if (res) {

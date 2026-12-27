@@ -96,6 +96,13 @@ internal static class BagPlace
 	}
 
 	// host walks stored parents. a client retries bag parenting and any announce still waiting.
+	internal static void ForgetSession()
+	{
+		Waiting.Clear();
+		Announcing.Clear();
+		SweepList.Clear();
+	}
+
 	internal static void Tick()
 	{
 		if (Net.IsServer)
@@ -112,7 +119,7 @@ internal static class BagPlace
 		for (int i = Waiting.Count - 1; i >= 0; i--)
 		{
 			Pending row = Waiting[i];
-			if (row.Info == null || row.Until < now || Settle(row.Info))
+			if (row.Info == null || row.Until < now || ItemId(row.Info) != row.ItemId || Settle(row.Info))
 				Waiting.RemoveAt(i);
 		}
 	}
@@ -185,12 +192,13 @@ internal static class BagPlace
 		if (item == null || si.container_data1.Value != InBag)
 			return true;
 
-		ushort net = si.container_netId.Value;
-		if (net == 0)
-			return false;
-		if (InThisBag(item, net))
+		if (!Net.IsRunning || !Net.IsClient || si.ItemUnavailable || si.IsRemoved)
 			return true;
-		if (!NetObjectRegistry.TryGetSyncInfo((knetid)net, out SyncInfo bag) || bag == null || bag.go == null)
+		if (!FixInvSync.InGame() || !ContainerLink.TryBag(si, out SyncInfo bag))
+			return false;
+		if (InThisBag(item, bag))
+			return true;
+		if (FixInvSync.RetryBlocked(si))
 			return false;
 
 		Container box = bag.container;
@@ -209,6 +217,7 @@ internal static class BagPlace
 		if (_force == null)
 			return false;
 
+		MoveCommit.PushApply();
 		try
 		{
 			_force.Invoke(null, new object[] { item, box });
@@ -218,25 +227,19 @@ internal static class BagPlace
 			Warn("place", ex);
 			return true;
 		}
-		return InThisBag(item, net);
+		finally { MoveCommit.PopApply(); }
+		return InThisBag(item, bag);
 	}
 
 	// true when this parent is that bag. a container with no sync id yet still counts as placed.
-	private static bool InThisBag(Item item, ushort net)
+	private static bool InThisBag(Item item, SyncInfo expected)
 	{
 		Transform parent = item.transform != null ? item.transform.parent : null;
 		if (parent == null || parent.GetComponent<Container>() == null)
 			return false;
 		if (!NetObjectRegistry.TryGetSyncInfo(parent.gameObject, out SyncInfo bag) || bag == null)
 			return true;
-		try
-		{
-			return (ushort)bag.syncId == net;
-		}
-		catch (Exception)
-		{
-			return true;
-		}
+		return ReferenceEquals(bag, expected);
 	}
 
 	// client. the bag byte arrived and the item is not in that bag yet. retry for 30s.
@@ -348,7 +351,7 @@ internal static class BagPlace
 	// longer matches the parent is written again, and other clients follow.
 	private static void Sweep()
 	{
-		if (_write == null)
+		if (_write == null || !FixInvSync.CanRefresh())
 			return;
 		if (!_sweeping)
 		{
@@ -447,7 +450,7 @@ internal static class BagPlace
 	// host. register the item and the bag, then store the live parent. client NewGO deletes an unregistered object, so this does not run there.
 	private static void Publish(Item item, GameObject box)
 	{
-		if (!Net.IsServer || item == null || _write == null)
+		if (!Net.LiveServer || item == null || _write == null)
 			return;
 		if (ItemSync.SuppressContainerWrite > 0) {
 			if (ItemSync.ParentTestSwap)
@@ -484,7 +487,7 @@ internal static class BagPlace
 	// host registers an object the spatial pass has not found. already registered objects are left alone.
 	private static void Ensure(GameObject go)
 	{
-		if (go == null || !Net.IsServer)
+		if (go == null || !Net.LiveServer)
 			return;
 		if (NetObjectRegistry.IsRegistered(go) || !NetObjectRegistry.ObjectShouldBeSynced(go))
 			return;

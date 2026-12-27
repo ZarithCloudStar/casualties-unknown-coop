@@ -55,6 +55,7 @@ public static class MoveCommit {
         public List<Move> moves;
         public float sentAt;
         public float expiresAt;
+        public bool superseded;
     }
 
     sealed class Receipt {
@@ -67,6 +68,7 @@ public static class MoveCommit {
 
     sealed class Book {
         public uint session;
+        public uint evicted;
         public readonly Dictionary<uint, Receipt> receipts = new Dictionary<uint, Receipt>();
         public readonly Queue<uint> order = new Queue<uint>();
     }
@@ -193,7 +195,7 @@ public static class MoveCommit {
             Attempt attempt = pair.Value;
             if (now >= attempt.expiresAt)
                 DropIds.Add(pair.Key);
-            else if (!Net.IsServer && now - attempt.sentAt >= ResendSeconds)
+            else if (!Net.IsServer && !attempt.superseded && now - attempt.sentAt >= ResendSeconds)
                 Send(attempt);
         }
         foreach (uint id in DropIds) Release(Attempts[id]);
@@ -354,7 +356,7 @@ public static class MoveCommit {
     }
 
     static void Submit(List<Move> moves) {
-        if (moves == null || moves.Count == 0 || !Net.IsRunning)
+        if (moves == null || moves.Count == 0 || moves.Count > 16 || !Net.IsRunning)
             return;
         if (_session == 0)
             _session = (uint)UnityEngine.Random.Range(1, int.MaxValue);
@@ -418,8 +420,11 @@ public static class MoveCommit {
                 continue;
             for (int i = old.moves.Count - 1; i >= 0; i--) {
                 ushort id = old.moves[i].item;
-                if (Newest.TryGetValue(id, out uint cur) && cur != old.id)
+                if (Newest.TryGetValue(id, out uint cur) && cur != old.id) {
+                    // Keep waiting for the untouched rows, never retry a subset as the same attempt.
+                    old.superseded = true;
                     old.moves.RemoveAt(i);
+                }
             }
             if (old.moves.Count == 0)
                 DropIds.Add(pair.Key);
@@ -457,8 +462,6 @@ public static class MoveCommit {
         writer.Put(attempt.session);
         writer.Put(attempt.id);
         int count = attempt.moves.Count;
-        if (count > 16)
-            count = 16;
         writer.Put((byte)count);
         for (int i = 0; i < count; i++) {
             Move move = attempt.moves[i];
@@ -501,6 +504,8 @@ public static class MoveCommit {
             SendReceipt(plr.playerId, prior);
             return;
         }
+        if (attempt == 0 || (book.evicted != 0 && unchecked((int)(attempt - book.evicted)) <= 0))
+            return;
         Receipt receipt = Commit(nb.body, session, attempt, moves, out bool terminal);
         if (receipt == null)
             return;
@@ -521,9 +526,16 @@ public static class MoveCommit {
         if (body == null || !body.conscious)
             return Refuse(session, attempt, MoveReason.Unconscious, moves);
 
+        if (moves.Count > 16)
+            return Refuse(session, attempt, MoveReason.BadSlot, moves);
         var bagWeight = new Dictionary<Container, float>();
         for (int i = 0; i < moves.Count; i++) {
             Move move = moves[i];
+            if (move.kind > MoveKind.Worn)
+                return Refuse(session, attempt, MoveReason.BadSlot, moves);
+            for (int j = 0; j < i; j++)
+                if (moves[j].item == move.item)
+                    return Refuse(session, attempt, MoveReason.BadSlot, moves);
             MoveReason reason = Check(body, move);
             if (reason == MoveReason.StillSyncing) {
                 terminal = false;
@@ -551,26 +563,59 @@ public static class MoveCommit {
                 return Refuse(session, attempt, MoveReason.ContainerLimits, moves);
         }
 
-        var touched = new List<(ushort id, byte version)>(moves.Count + 2);
+        // Capture the initial occupants too. A swap can displace an item before
+        // its own turn, and a failing native operation can mutate before returning.
+        var origins = new List<Origin>(moves.Count + 2);
+        foreach (Move move in moves) {
+            Item item = FindServerItem(move.item, move.itemVer, out _);
+            if (!Capture(item, origins))
+                return Refuse(session, attempt, MoveReason.Taken, moves);
+            if (move.kind != MoveKind.Slot && move.kind != MoveKind.Worn)
+                continue;
+            if (ResolveBody(move.destNet, move.destVer, out NetBody owner) != MoveReason.Ok)
+                return Refuse(session, attempt, MoveReason.Taken, moves);
+            Item occupant = move.kind == MoveKind.Slot ? owner.body.GetItem(move.destSlot)
+                : owner.body.GetWearableBySlotID(item.Stats.wearSlotId);
+            if (occupant != null && !Capture(occupant, origins))
+                return Refuse(session, attempt, MoveReason.Taken, moves);
+        }
+        if (origins.Count > 16) // the receipt must cover the entire change
+            return Refuse(session, attempt, MoveReason.BadSlot, moves);
         MoveReason applyReason = MoveReason.Ok;
+        bool wasApplying = _applying;
         ItemSync.SuppressContainerWrite++;
         _commit++;
         _applying = true;
         try {
             for (int i = 0; i < moves.Count; i++) {
-                applyReason = ApplyMove(moves[i], touched);
+                applyReason = ApplyMove(moves[i], origins);
                 if (applyReason != MoveReason.Ok)
                     break;
             }
+            if (applyReason == MoveReason.Ok) {
+                foreach (Move move in moves)
+                    if (!Matches(move, Current(move.item, move.itemVer))) {
+                        applyReason = MoveReason.BadSlot;
+                        break;
+                    }
+            }
+        } catch (System.Exception e) {
+            applyReason = MoveReason.Taken;
+            log.warn($"[move] apply failed attempt={attempt}: {e}");
         } finally {
-            _applying = false;
-            _commit--;
-            ItemSync.SuppressContainerWrite--;
+            try {
+                if (applyReason != MoveReason.Ok)
+                    RestoreOrigins(origins, attempt);
+            } finally {
+                _applying = wasApplying;
+                _commit--;
+                ItemSync.SuppressContainerWrite--;
+            }
         }
 
-        for (int i = 0; i < touched.Count; i++) {
-            var (id, version) = touched[i];
-            if (!ItemSync.TryGetItemSyncInfo((knetid)id, out SyncInfo si) || si.Version != version)
+        foreach (Origin origin in origins) {
+            Row row = origin.row;
+            if (!ItemSync.TryGetItemSyncInfo(row.item, out SyncInfo si) || si.Version != row.itemVer)
                 continue;
             if (si.go != null && si.go.transform.parent == null)
                 si.WriteObjectIntoPacket();
@@ -578,18 +623,9 @@ public static class MoveCommit {
                 si.WriteContainerInfo();
         }
 
-        var rows = new List<Row>(touched.Count);
-        for (int i = 0; i < touched.Count; i++)
-            rows.Add(Current(touched[i].id, touched[i].version));
-        for (int i = 0; i < moves.Count; i++) {
-            bool listed = false;
-            for (int j = 0; j < rows.Count; j++) {
-                if (rows[j].item == moves[i].item && rows[j].itemVer == moves[i].itemVer)
-                    listed = true;
-            }
-            if (!listed)
-                rows.Add(Current(moves[i].item, moves[i].itemVer));
-        }
+        var rows = new List<Row>(origins.Count);
+        foreach (Origin origin in origins)
+            rows.Add(Current(origin.row.item, origin.row.itemVer));
         return new Receipt {
             session = session,
             attempt = attempt,
@@ -661,10 +697,12 @@ public static class MoveCommit {
         return owner.body == null ? MoveReason.Unconscious : MoveReason.Ok;
     }
 
-    static MoveReason ApplyMove(Move move, List<(ushort id, byte version)> touched) {
+    static MoveReason ApplyMove(Move move, List<Origin> origins) {
         Item item = FindServerItem(move.item, move.itemVer, out MoveReason itemReason);
         if (item == null)
             return itemReason == MoveReason.StillSyncing ? MoveReason.Taken : itemReason;
+        if (!Captured(item, origins))
+            return MoveReason.Taken;
         if (move.kind == MoveKind.Bag) {
             MoveReason reason = ResolveBag(move.destNet, move.destVer, out Container container);
             if (reason == MoveReason.StillSyncing)
@@ -672,45 +710,125 @@ public static class MoveCommit {
             if (reason != MoveReason.Ok)
                 return reason;
             // Earlier moves in this gesture may have filled or moved the destination.
-            reason = ItemSync.Container_ForceLoadItemForMove(item, container);
-            if (reason == MoveReason.Ok)
-                Note(item, touched);
-            return reason;
+            return ItemSync.Container_ForceLoadItemForMove(item, container);
         }
         if (move.kind == MoveKind.World) {
             BagSleep.Wake(item);
             ItemSync.SafeUnloadItem(item);
             HeldSeat.Release(item);
-            Note(item, touched);
             return MoveReason.Ok;
         }
         MoveReason bodyReason = ResolveBody(move.destNet, move.destVer, out NetBody owner);
         if (bodyReason != MoveReason.Ok)
             return bodyReason == MoveReason.StillSyncing ? MoveReason.Taken : bodyReason;
         BagSleep.Wake(item);
+        // A native callback may have filled a seat since the batch was checked.
+        Item occupant = move.kind == MoveKind.Worn ? owner.body.GetWearableBySlotID(item.Stats.wearSlotId)
+            : owner.body.GetItem(move.destSlot);
+        if (occupant != null && !Captured(occupant, origins))
+            return MoveReason.Taken;
         if (move.kind == MoveKind.Worn) {
             if (!ItemSync.Body_ForceWearWearable(owner.body, item))
                 return MoveReason.BadSlot;
-            Note(item, touched);
             return MoveReason.Ok;
         }
-        Item occupant = owner.body.GetItem(move.destSlot);
-        if (occupant != null && occupant != item) {
+        if (occupant != null && occupant != item)
             owner.body.DropItem(move.destSlot);
-            Note(occupant, touched);
-        }
         ItemSync.MoveToSlot(owner.body, item, move.destSlot);
-        Note(item, touched);
         return MoveReason.Ok;
     }
 
-    static void Note(Item item, List<(ushort id, byte version)> touched) {
-        if (item == null || !ItemSync.TryGetSyncInfo(item, out SyncInfo si) || si == null)
-            return;
-        var key = (id: (ushort)si.syncId, version: si.Version);
-        if (key.id == 0 || touched.Contains(key))
-            return;
-        touched.Add(key);
+    struct Origin {
+        public Item item;
+        public Row row;
+        public Transform parent;
+        public Vector3 position, scale;
+        public Quaternion rotation;
+        public Vector2 velocity;
+        public float spin;
+        public RigidbodyType2D type;
+        public bool simulated;
+    }
+
+    static bool Captured(Item item, List<Origin> origins) {
+        foreach (Origin o in origins)
+            if (o.item == item)
+                return FindServerItem(o.row.item, o.row.itemVer, out _) == item;
+        return false;
+    }
+
+    static bool Capture(Item item, List<Origin> origins) {
+        if (item == null)
+            return false;
+        foreach (Origin prior in origins)
+            if (prior.item == item)
+                return true;
+        if (!ItemSync.TryGetSyncInfo(item, out SyncInfo si) || si == null ||
+            FindServerItem(si.syncId, si.Version, out _) != item)
+            return false;
+        Row row = Current(si.syncId, si.Version);
+        if (!ResolveRowTarget(row, out _, out _))
+            return false;
+        var t = item.transform;
+        var origin = new Origin { item = item, row = row, parent = t.parent,
+            position = t.localPosition, rotation = t.localRotation, scale = t.localScale };
+        if (item.rb != null) {
+            origin.type = item.rb.bodyType;
+            origin.simulated = item.rb.simulated;
+            origin.velocity = item.rb.velocity;
+            origin.spin = item.rb.angularVelocity;
+        }
+        origins.Add(origin);
+        return true;
+    }
+
+    static void RestoreOrigins(List<Origin> origins, uint attempt) {
+        // Empty changed seats first, so restoring A never drops B over a third item.
+        for (int pass = 0; pass < 2; pass++) {
+            foreach (Origin o in origins) {
+                try {
+                    Row r = o.row;
+                    if (o.item == null || FindServerItem(r.item, r.itemVer, out _) != o.item ||
+                        !ResolveRowTarget(r, out Container bag, out NetBody owner)) {
+                        if (pass == 1)
+                            log.warn($"[move] rollback stale attempt={attempt} item={r.item}");
+                        continue;
+                    }
+                    Item item = o.item;
+                    var t = item.transform;
+                    if (pass == 0) {
+                        if (t.parent != o.parent && t.parent != null)
+                            ItemSync.DetachToWorld(item);
+                        continue;
+                    }
+                    if (t.parent == null && r.data != 0) {
+                        if (bag != null && bag.transform == o.parent && !bag.transform.IsChildOf(t))
+                            ItemSync.Container_ForceLoadItem(item, bag);
+                        else if (r.data == 100 && owner.body.LimbByName(item.Stats.desiredWearLimb)?.transform == o.parent &&
+                                 owner.body.GetWearableBySlotID(item.Stats.wearSlotId) == null)
+                            ItemSync.Body_ForceWearWearable(owner.body, item);
+                        else if (r.data >= 200 && owner.body.slots[r.data - 200].transform == o.parent &&
+                                 owner.body.GetItem(r.data - 200) == null)
+                            ItemSync.MoveToSlot(owner.body, item, r.data - 200);
+                    }
+                    if (t.parent != o.parent || (r.data != 0 && t.parent == null)) {
+                        log.warn($"[move] rollback incomplete attempt={attempt} item={r.item}");
+                        continue;
+                    }
+                    t.localPosition = o.position;
+                    t.localRotation = o.rotation;
+                    t.localScale = o.scale;
+                    if (item.rb != null) {
+                        item.rb.bodyType = o.type;
+                        item.rb.simulated = o.simulated;
+                        item.rb.velocity = o.velocity;
+                        item.rb.angularVelocity = o.spin;
+                    }
+                } catch (System.Exception e) {
+                    log.warn($"[move] rollback attempt={attempt} item={o.row.item}: {e}");
+                }
+            }
+        }
     }
 
     static bool Landed(List<Move> moves, List<Row> rows) {
@@ -798,12 +916,12 @@ public static class MoveCommit {
             return;
         if (receipt.reason == MoveReason.StillSyncing)
             return;
-        if (Attempts.TryGetValue(receipt.attempt, out Attempt attempt)) {
-            Release(attempt);
-            string alert = ContainerAlert(receipt.reason);
-            if (!receipt.accepted && alert != null && PlayerCamera.main != null)
-                Util.DoAlert(alert);
-        }
+        if (!Attempts.TryGetValue(receipt.attempt, out Attempt attempt))
+            return;
+        Release(attempt);
+        string alert = ContainerAlert(receipt.reason);
+        if (!receipt.accepted && alert != null && PlayerCamera.main != null)
+            Util.DoAlert(alert);
         if (receipt.rows == null)
             return;
         _applying = true;
@@ -929,6 +1047,7 @@ public static class MoveCommit {
         }
         if (book.session != session) {
             book.session = session;
+            book.evicted = 0;
             book.receipts.Clear();
             book.order.Clear();
         }
@@ -940,8 +1059,12 @@ public static class MoveCommit {
             return;
         book.receipts[receipt.attempt] = receipt;
         book.order.Enqueue(receipt.attempt);
-        while (book.order.Count > Remember)
-            book.receipts.Remove(book.order.Dequeue());
+        while (book.order.Count > Remember) {
+            uint id = book.order.Dequeue();
+            book.receipts.Remove(id);
+            if (book.evicted == 0 || unchecked((int)(id - book.evicted)) > 0)
+                book.evicted = id;
+        }
     }
 
     static void SendReceipt(knetid playerId, Receipt receipt) {
@@ -993,7 +1116,7 @@ public static class MoveCommit {
         return receipt;
     }
 
-    static void Clear() {
+    internal static void Clear() {
         Attempts.Clear();
         Exclusive.Clear();
         Guard.Clear();

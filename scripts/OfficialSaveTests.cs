@@ -190,6 +190,73 @@ static class Program {
         new SaveSlotStore(profile);
         Test(!Directory.Exists(pending) && before==Digest(profile),"restart after marker cleans spent plan without rollback");
     }
+    static void TestRecovery(string root, string sample, Action<string> validate) {
+        for (int step = 0; step <= 6; step++) {
+            string profile = Combine(root, "crash" + step);
+            var store = new SaveSlotStore(profile);
+            store.Publish(1, new SlotMeta { name="old" }, sample, validate);
+            string previous = store.Read(1).destination;
+            string old = store.Data(1);
+            store.Publish(1, new SlotMeta { name="new" }, sample, validate);
+            string side = store.Data(1), anchor = ChangeExtension(side, ".sv");
+            string id = GetFileNameWithoutExtension(side);
+            string stage = Combine(store.State, id);
+            string archived = stage + ".previous";
+            string digest = (string)typeof(SaveSlotStore).GetMethod("Digest",BindingFlags.NonPublic|BindingFlags.Static)
+                .Invoke(null,new object[] {side,false});
+            // Reconstruct each durable boundary using a pair of real sealed generations.
+            Json(Combine(store.State, "publication.json"), new { id, previous, digest, slot = 1 });
+            if (step < 4 || step == 6) File.Move(anchor, stage + ".tmp");
+            if (step < 3 || step == 6) Directory.Move(side, stage);
+            if (step == 6) File.Delete(Combine(store.State,"publication.json")); // older build
+            if (step < 2) Directory.Move(archived, old);
+            if (step < 1) File.Move(archived + ".sv", Combine(store.Root, previous));
+            if (step == 5) File.WriteAllText(Combine(side, "mp_rules.json"), "broken");
+            store = new SaveSlotStore(profile);
+            store.PrepareLoad(1, validate);
+            Test(store.Ids.Length == 1 && store.Read(1).meta.name == (step == 3 || step == 4 ? "new" : "old")
+                && Hash(ChangeExtension(store.Data(1), ".sv")) == Hash(Combine(store.Working,"save.sv")),
+                "publication restart boundary " + step);
+            var marker = Combine(store.Working,"sentinel");
+            File.WriteAllText(marker,"old");
+            int calls = 0;
+            try { store.PrepareLoad(1, _ => { if (++calls == 2) throw new IOException("injected"); }); }
+            catch (IOException) { }
+            Test(calls == 2 && File.Exists(marker), "failed working copy preserves previous session");
+            Directory.Move(store.Working, Combine(store.State,"session.previous"));
+            store = new SaveSlotStore(profile);
+            Test(File.Exists(marker), "interrupted working switch recovers");
+        }
+        var dest = Combine(root,"body","NAME_test");
+        var bytes = File.ReadAllBytes(Combine(sample,"save.sv"));
+        void Reject(string path) => throw new IOException("injected validation failure");
+        try { AtomicCheckpoint.Write(dest, bytes, Reject); } catch (IOException) { }
+        Test(!Directory.Exists(dest), "failed first checkpoint leaves no player directory");
+        AtomicCheckpoint.Write(dest, bytes, path => Check(path));
+        string target = Combine(dest,"save.sv");
+        string original = Hash(target);
+        try { AtomicCheckpoint.Write(dest, new byte[]{1}, Reject); } catch (IOException) { }
+        Test(Hash(target) == original, "failed validation preserves old player bytes");
+        if (OperatingSystem.IsWindows()) {
+            bool failed = false;
+            using (File.Open(target,FileMode.Open,FileAccess.Read,FileShare.None)) {
+                try { AtomicCheckpoint.Write(dest,new byte[]{2},_=>{}); } catch (IOException) { failed=true; }
+            }
+            Test(failed && Hash(target)==original, "locked destination preserves old player bytes");
+        }
+        AtomicCheckpoint.Write(dest, bytes, path => Check(path));
+        Test(Hash(target)==original, "validated replacement succeeds after unlock");
+        var empty = new SaveSlotStore(Combine(root,"empty-player"));
+        Copy(sample,empty.Working,true);
+        Directory.CreateDirectory(Combine(empty.Working,"NAME_empty"));
+        empty.Publish(1,new SlotMeta{name="clean"},empty.Working,validate);
+        Test(!Directory.Exists(Combine(empty.Data(1),"NAME_empty")), "empty legacy directory cannot block publication");
+        File.WriteAllText(Combine(empty.Working,"NAME_empty","save.sv"),"corrupt");
+        bool invalid = false;
+        try { empty.Publish(1,new SlotMeta{name="bad"},empty.Working,validate); } catch (Exception) { invalid = true; }
+        Test(invalid && empty.Read(1).meta.name=="clean","damaged player is retained and reported");
+    }
+
     static void Main(string[] args) {
         var root = Combine(args[0],"profile");
         var store = new SaveSlotStore(root);
@@ -207,6 +274,17 @@ static class Program {
         Test(!assembly.GetReferencedAssemblies().Any(a=>a.Name.StartsWith("CuSave")), "no CuSave dependency");
         var validate = assembly.GetType("Together.SaveSlots",true).GetMethod("ValidateCore", BindingFlags.NonPublic|BindingFlags.Static);
         void Validate(string dir) => validate.Invoke(null,new object[]{dir,(Action<string>)Console.WriteLine});
+        TestRecovery(Combine(args[0],"recovery"),args[2],Validate);
+        if (args.Length > 5 && !string.IsNullOrEmpty(args[5])) {
+            var fixture = new SaveSlotStore(Combine(args[0],"feedback-slot"));
+            string name = GetFileName(args[5]);
+            Copy(args[5],Combine(fixture.Root,name));
+            fixture.PrepareLoad(7,Validate);
+            var head = fixture.Read(7);
+            Test(head.destination == ChangeExtension(name,".sv") && head.players.Length == 2 &&
+                head.players.All(p => Hash(Combine(fixture.Working,p,"save.sv")) == Hash(Combine(args[5],p,"save.sv"))),
+                "slot 7 " + name + " world validated and both characters copied intact");
+        }
         CandidateFailures(Combine(args[0],"candidate-failures"),args[2],Validate);
         var migration = new LegacyMigration(store,Validate);
         Test(!migration.Needed && store.Root == Combine(root,"mp_save","coop4") && store.LegacyRoot == root &&

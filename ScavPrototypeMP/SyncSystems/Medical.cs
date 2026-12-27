@@ -2556,7 +2556,12 @@ return false; // i wanna override the og anyway
 
 
 if (force > body.jumpSpeed * 1.66f) {
-body.DoFurTuft();
+    var effects = l.GetOrAddComponent<AnyDataContainerComponent>();
+    double now = Time.realtimeSinceStartupAsDouble;
+    if (now - effects.GetOrDefault("lastFurTuft", double.NegativeInfinity) > 0.4) {
+        effects.Set("lastFurTuft", now);
+        body.DoFurTuft();
+    }
 }
 if (force > UnityEngine.Random.Range(body.jumpSpeed * 1.55f, body.jumpSpeed * 4.4f) * ((l.muscleHealth < 50f) ? 0.632f : 1f)) {
 if (force > body.jumpSpeed * 2.6f) {
@@ -3042,7 +3047,6 @@ _healthsync_cur_body++;
 
 if (npc._SERVER_healthsync_skip_frame) {
 npc._SERVER_healthsync_skip_frame = false;
-_healthsync_cur_body++;
 continue;
 }
 if (!npc.body.alive) {
@@ -3077,6 +3081,7 @@ public const float SyncFrequencyHealth = 0.9124532513f;
 
 public float timer_HealthUpdateSyncClients = 0;
 protected void Update() {
+if (!Net.IsRunning) return;
 if (Net.IsClient) {
 FlushHeldHealth();
 return;

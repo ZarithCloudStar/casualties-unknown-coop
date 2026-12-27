@@ -69,7 +69,7 @@ internal static class ExposedCoreAuthority {
 [HarmonyPatch(typeof(CustomItemBehaviour), "Update")]
 internal static class CustomItemBehaviour_ExposedCorePatch {
     static bool Prefix(CustomItemBehaviour __instance) {
-        if (__instance == null) return true;
+        if (!Net.IsRunning || __instance == null) return true;
         var item = __instance.GetComponent<Item>();
         if (item == null || item.id != "exposedcore" || item.condition > 0f) return true;
         if (Net.IsServer) ExposedCoreAuthority.Handle(item);

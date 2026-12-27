@@ -223,7 +223,30 @@ public class WorldMP : CasualtiesTogetherSingleton {
 
 
     }
-    void OnSceneLoaded(Scene a, LoadSceneMode b) {
+    void OnSceneLoaded(Scene a, LoadSceneMode b) => ClearWorldParts();
+
+    internal static void ClearGenerationState() {
+        ClearWorldParts();
+        client_technically_finished_worldgen_now_just_waiting_for_server = false;
+        WorldGeneration_GenerateWorld_MultiplayerPatch.firstworldgenparams = default;
+        WorldGeneration_GenerateWorld_MultiplayerPatch.client_firstworldgenparams_are_used = true;
+    }
+
+    // Capture the manager at the Harmony entry point, before Unity first advances
+    // the iterator. Nested vanilla phases must stop on a reconnect as well.
+    internal static IEnumerator ForSession(IEnumerator routine, object owner, WorldGeneration generationWorld) {
+        try {
+            while (owner != null && Net.IsRunning && !Net.ShuttingDown && ReferenceEquals(owner, Net.EntityManager)
+                && generationWorld != null && generationWorld == world && routine.MoveNext()) {
+                var step = routine.Current;
+                if (!ReferenceEquals(owner, Net.EntityManager)) yield break;
+                yield return step is IEnumerator nested && !(step is CustomYieldInstruction)
+                    ? ForSession(nested, owner, generationWorld) : step;
+            }
+        } finally { (routine as IDisposable)?.Dispose(); }
+    }
+
+    static void ClearWorldParts() {
         aaaaaaaaaaaaaaaaaaaaaaaaaaa = null;
         bbbbbbbbbbbbbbbbbbbbbbbbbbb = null;
         ccccccccccccccccccccccccccc = null;
@@ -563,11 +586,13 @@ public class WorldMP : CasualtiesTogetherSingleton {
             foreach (var item in ScavPlayer.BodyToPlayerDict.Values) {
                 item.pos = Vector2.zero;
                 if (!item.IsLocal && item.body != null) {
-                    item.netBody.SetNetIgnoreTime(1);
+                    if (item.TryGetNetBody(out var body)) body.SetNetIgnoreTime(1);
                 }
-                if (item.ServerPlayerState != null) {
-                    item.ServerPlayerState.OnWorldgenStart();
-                }
+            }
+
+            // Spectators and players between bodies also need a fresh completion handshake.
+            foreach (var player in ScavPlayer.ClientIdToPlayerDict.Values) {
+                player.ServerPlayerState?.OnWorldgenStart();
             }
 
         }
@@ -576,7 +601,7 @@ public class WorldMP : CasualtiesTogetherSingleton {
 
 
 #if FULLGAME
-        if (Net.IsClient && WorldSnapshotTransfer.SnapshotMode) {
+        if (Net.IsRunning && Net.IsClient && WorldSnapshotTransfer.SnapshotMode) {
             yield return WorldSnapshotTransfer.ClientLoad();
             yield break;
         }

@@ -356,6 +356,9 @@ static class TraderScript_Start_MultiplayerPatch {
             __instance.farEnoughToMove = true;
             if (!Net.IsClient) {
                 __instance.didMove = false;
+#if FULLGAME
+                if (!TraderLoadRecovery.HasPendingRestore(__instance) && !TraderLoadRecovery.IsRestoring)
+#endif
                 TraderCommit.Publish(__instance);
             }
         }
@@ -1120,6 +1123,10 @@ public static class TraderScript_MeetPlayer_MultiplayerPatch {
     internal static bool EnsureFirstMeet(TraderScript trader, Body prefer = null) {
         if ((trader == null) || !Net.IsServer || trader.startedConvo)
             return false;
+#if FULLGAME
+        if (TraderLoadRecovery.IsRestoring)
+            return false;
+#endif
         TrackerTrader tt = trader.GetOrAddComponent<TrackerTrader>();
         float reputation = 0f;
         float hostility = 0f;

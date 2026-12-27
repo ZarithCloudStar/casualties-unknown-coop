@@ -1124,16 +1124,10 @@ if (rrrr.Count == 0) {
 return null;
 }
 rrrr.Sort((a, b) => {
-if (!a.IsAltTab && b.IsAltTab) {
-return -1;
-}
-if (a.ServerPlayerState.last_cursormove > b.ServerPlayerState.last_cursormove) {
-return -1;
-} else if (a.ServerPlayerState.last_cursormove == b.ServerPlayerState.last_cursormove) {
-return 0;
-} else {
-return 1;
-}
+int focus = a.IsAltTab.CompareTo(b.IsAltTab);
+if (focus != 0) return focus;
+int recent = b.ServerPlayerState.last_cursormove.CompareTo(a.ServerPlayerState.last_cursormove);
+return recent != 0 ? recent : a.playerId.id.CompareTo(b.playerId.id);
 });
 return rrrr[0];
 }

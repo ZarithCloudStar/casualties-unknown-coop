@@ -651,6 +651,10 @@ internal static class TraderCommit {
             }
         }
         if (live != null && live.items != null) {
+#if FULLGAME
+            if (TraderLoadRecovery.IsRestoring)
+                return;
+#endif
             Body body = null;
             ScavPlayer.TryGetPlayerAndBodyFromClientId(clientId, out _, out body);
             // First impression may already exist; an inventory request must still receive a reply.

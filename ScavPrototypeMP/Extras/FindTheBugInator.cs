@@ -486,6 +486,7 @@ static class FindTheBugInatorForceLoad {
 static class FindTheBugInatorClientDrop {
     static void Prefix(out SyncInfo[] __state) {
         __state = null;
+        if (!Multiplayer.verbose) return;
         try {
             SyncInfo[] src = ItemSync.Client_last_inventory_state;
             if (src != null)

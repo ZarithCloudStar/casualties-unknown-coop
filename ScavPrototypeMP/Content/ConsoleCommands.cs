@@ -3491,7 +3491,7 @@ pass == server_admin_password
 
 if (
 !removed_server_admins.Contains(plr.GetPersistentId()) &&
-(plr.ServerPlayerState.admin_privilege || is_pass || KnownPersons.IsSteamUserPrivileged(plr.SteamId))
+plr.ServerPlayerState != null && (plr.ServerPlayerState.admin_privilege || is_pass)
 ) {
 server_admins.Add(plr);
 var str = $"[<color=red>ADMIN</color>] {plr} <color=green><b>ENTERS</b></color> server console!";

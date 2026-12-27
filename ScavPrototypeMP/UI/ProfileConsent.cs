@@ -54,7 +54,6 @@ internal static class ProfileConsent {
                 GUILayout.Label(Lang.Get("mmct_trusted_nobody"));
             DrawTrustEntries();
             DrawToggle("TrustSteamFriends", "mmct_profile_steam_friends");
-            DrawToggle("TrustPrivilegedKnownPersons", "mmct_profile_known_players");
         }
         if (notice != null)
             GUILayout.Label(Lang.Get(notice));

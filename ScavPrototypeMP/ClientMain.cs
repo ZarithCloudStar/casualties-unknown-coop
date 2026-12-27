@@ -939,13 +939,20 @@ public class ClientMain : MonoBehaviour {
 
         ServerIsGeneratingWorld = !worldgenerated;
 
-        UnityEngine.Random.state = randomstate.State;
+        if (!SharedMain.LocalWorldIsGenerating)
+            UnityEngine.Random.state = randomstate.State;
     }
 
 
 
 
     static int layerModifierGeneration;
+    internal static void InvalidateGeneration() {
+        layerModifierGeneration++;
+        ServerIsGeneratingWorld = false;
+        _last_reminderpack_while_generating_received = false;
+        SharedMain.LocalWorldIsGenerating = SharedMain.LocalWorldIsGenerated = false;
+    }
 
     [ClientReceiver((byte)NetmsgId.CLIENT_Announce_LayerModifier)]
     static void ClientReceiver__Announce_LayerModifier(knetid _, LiteNetLib.Utils.NetDataReader reader) {
@@ -962,9 +969,9 @@ public class ClientMain : MonoBehaviour {
     }
 
     static IEnumerator ApplyAnnouncedLayerModifier(LayerModifier modifier, int generation, float? gravity) {
-        while (Net.IsClient && generation == layerModifierGeneration &&
+        while (Net.IsRunning && Net.IsClient && generation == layerModifierGeneration &&
             (!Util.IsWorldGenerated() || SharedMain.LocalWorldIsGenerating)) yield return null;
-        if (!Net.IsClient || generation != layerModifierGeneration || modifier.active) yield break;
+        if (!Net.IsRunning || !Net.IsClient || generation != layerModifierGeneration || modifier.active) yield break;
 
         var world = WorldGeneration.world;
 #if FULLGAME
@@ -1024,7 +1031,7 @@ public class ClientMain : MonoBehaviour {
 
 
     [ClientReceiver((byte)NetmsgId.CLIENT_CreateInstance, false)]
-    static void ClientReceiver__CreateInstance(uint _, LiteNetLib.Utils.NetDataReader reader) {
+    static void ClientReceiver__CreateInstance(knetid _, LiteNetLib.Utils.NetDataReader reader) {
 
         reader.Get(out Vector2 where);
         reader.Get(out float rot);
@@ -1183,7 +1190,8 @@ public class ClientMain : MonoBehaviour {
 		WorldGeneration_GenerateWorld_MultiplayerPatch.client_firstworldgenparams_are_used = true;
 		
 
-		UnityEngine.Random.state = sgap.randomstate;
+        if (!SharedMain.LocalWorldIsGenerating)
+            UnityEngine.Random.state = sgap.randomstate;
 
 
         // setting the settings

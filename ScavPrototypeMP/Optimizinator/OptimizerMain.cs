@@ -30,7 +30,7 @@ private static Harmony _harmony;
 private static float _reportAt;
 private static bool _installed;
 
-internal static void Install() {
+internal static void Install(System.Collections.Generic.HashSet<Type> installed) {
 if (_installed)
 return;
 _installed = true;
@@ -85,9 +85,11 @@ Try(typeof(FixItemTooltip));
 Try(typeof(FixInvDrag));
 Try(typeof(FixSimRange));
 FindTheBug.Install(_harmony);
-Try(typeof(ItemTick));
-Try(typeof(HeldSeat));
-Try(typeof(BodyCache));
+// These Together patches also run in the plugin's namespace scan.
+// Keep the second attempt for missed classes and failed registrations only.
+if (!installed.Contains(typeof(ItemTick))) Try(typeof(ItemTick));
+if (!installed.Contains(typeof(HeldSeat))) Try(typeof(HeldSeat));
+if (!installed.Contains(typeof(BodyCache))) Try(typeof(BodyCache));
 _reportAt = Time.realtimeSinceStartup + Mathf.Max(1f, ReportSeconds.Value);
 Log.LogDebug($"[KrokV5Opt] v{OptimizerMain.Version} compress={CompressPooling.Value} imgui={CacheImguiStyles.Value}");
 
@@ -113,11 +115,13 @@ FarBody.Tick();
 internal static void Tick() {
 if (!_installed)
 return;
-SafetyNet.Tick();
-SlowStamp.Tick();
+if (Net.LiveServer) {
+    SafetyNet.Tick();
+    SlowStamp.Tick();
+}
 BodyViewParticles.Tick();
 WallholeZones.Tick();
-BagPlace.Tick();
+if (Net.IsRunning) BagPlace.Tick();
 FixInvSync.Tick();
 #if FULLGAME
 SyncInfoPark.Tick();

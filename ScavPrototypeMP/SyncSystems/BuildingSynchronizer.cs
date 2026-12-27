@@ -62,10 +62,14 @@ public class HeaterMultiplayerRewrite : MonoBehaviour {
             heater.lastTime = (Time.time);
 
             foreach (var nb in NetBody.GetBodiesInRadius(heater.transform.position, radius)) {
-                var body = nb.body;
+                var body = nb != null ? nb.body : null;
                 if (body == null) {
                     continue;
                 }
+#if FULLGAME
+                if (JoinSpawnProtection.BlocksDamage(body))
+                    continue;
+#endif
 
                 if (
                     ((heater.isHeater && body.temperature < heater.desiredTemp) || (!heater.isHeater && body.temperature > heater.desiredTemp))
@@ -1278,8 +1282,13 @@ public static class SpiderHandler_CheckForLimbDamage_MultiplayerPatch {
 
         if (ScavPlayer.TryGetPlayerAndBodyFromClientId(clientId, out var plr, out var body) &&
             body.conscious && // assuming that theyre fighting the creature, else server will do the damage on their own
-            limbid < body.limbs.Count() && 
-            NetObjectRegistry.TryGetSyncInfo(spider_syncid, out var si) && si.IsSpider()
+            body.limbs != null && limbid < body.limbs.Count() && body.limbs[limbid] != null &&
+            NetObjectRegistry.TryGetSyncInfo(spider_syncid, out var si) && si != null && !si.IsDestroyed &&
+            si.IsSpider() && si.spider != null && si.spider.isActiveAndEnabled && si.spider.biteCooldown <= 0f &&
+#if FULLGAME
+            !JoinSpawnProtection.BlocksDamage(body) &&
+#endif
+            KM.DistanceCheck(si.spider.transform.position, body.limbs[limbid].transform.position, 8f)
         ) {
 
             if (DebugHelp._DEV_VISUALISE_NET_EVENTS) DebugHelp.OnNetEvent(plr.body.transform.position, $"S: SpiderJustBitMeFuck");
@@ -1297,7 +1306,7 @@ public static class SpiderHandler_CheckForLimbDamage_MultiplayerPatch {
     [HarmonyPatch(typeof(SpiderHandlerTBE), nameof(SpiderHandlerTBE.DamageLimb))]
     static class SpiderHandlerTBE_DamageLimb_MultiplayerPatch {
         static bool Prefix() {
-            return Net.IsServer;
+            return !Net.IsRunning || Net.IsServer;
         }
     }
 

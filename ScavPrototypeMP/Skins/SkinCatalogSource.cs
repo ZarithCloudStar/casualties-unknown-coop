@@ -151,7 +151,7 @@ internal static class SkinCatalogSource {
                     "deflate" => new DeflateStream(memory, CompressionMode.Decompress),
                     _ => throw new IOException("Unsupported catalog content encoding."),
                 };
-                decoded = SkinCatalogFiles.ReadLimited(decompressed, -1, limit);
+                decoded = SkinCatalogFiles.ReadLimited(decompressed, -1, Math.Min(limit, 32 * 1024 * 1024));
             }
             return (decoded, response.Headers[HttpResponseHeader.ETag], digest != null);
         }

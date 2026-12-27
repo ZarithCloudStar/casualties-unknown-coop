@@ -123,7 +123,7 @@ internal static class WorldObjectSnapshot {
         return WorldObjectSnapshotData.Decode(bytes, world.biomeDepth, world.width, world.height, WoundView.view.cInfo[2]).objects.Count;
     }
 
-    internal static void PreflightRestore(byte[] bytes) {
+    internal static WorldObjectDocument PreflightRestore(byte[] bytes) {
         RequireWorld();
         var world = WorldGeneration.world;
         var document = WorldObjectSnapshotData.Decode(bytes, world.biomeDepth, world.width, world.height, WoundView.view.cInfo[2]);
@@ -170,14 +170,13 @@ internal static class WorldObjectSnapshot {
         }
         if (foldedHeaters > 0) log.l($"LOAD: folded {foldedHeaters} legacy crystal Heater component(s) into crystal state");
         log.l($"LOAD: world preflight format={document.version} objects={document.objects.Count} backgrounds={document.backgrounds.Count} bytes={bytes.Length}");
+        return document;
     }
 
     internal static void Deserialize(byte[] bytes) {
-        RequireWorld();
-        PreflightRestore(bytes); // no destructive cleanup before structural/critical checks pass
+        // Keep the checked document local to this synchronous restore.
+        var document = PreflightRestore(bytes);
         var world = WorldGeneration.world;
-        // Decode and validate the WHOLE file before removing any generated object.
-        var document = WorldObjectSnapshotData.Decode(bytes, world.biomeDepth, world.width, world.height, WoundView.view.cInfo[2]);
         int legacyWoken = 0;
         var prefabs = new Dictionary<int, GameObject>();
         var batch = new Batch { world = world, session = WorldSnapshotTransfer.Session };
@@ -256,6 +255,7 @@ internal static class WorldObjectSnapshot {
         yield return null;
         if (!Net.IsRunning || batch.world == null || !ReferenceEquals(batch.world, WorldGeneration.world) ||
             !ReferenceEquals(batch.session, WorldSnapshotTransfer.Session)) {
+            if (Net.IsServer) TraderLoadRecovery.Cancel();
             log.warn("LOAD: world object restore cancelled; world/session changed");
             yield break;
         }

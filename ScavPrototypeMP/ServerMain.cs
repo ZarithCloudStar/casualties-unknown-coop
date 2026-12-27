@@ -343,13 +343,8 @@ RadiationLine.line.Deactivate();
 }
 }
 
-if (Util.IsInWorld() && timeScale.Value.IsFinite()) {
-var diff = Time.timeScale - timeScale.Value;
-if (diff >= 1f) {
-
-}
-Time.timeScale = timeScale.Value;
-}
+if (Util.IsInWorld() && timeScale.Value.IsFinite())
+    ApplyServerTimeScale(timeScale.Value);
 
 
 RadiationLine_Update_MultiplayerPatch.timeGone = radlinestate.Value;
@@ -360,6 +355,13 @@ RadiationLine_Update_MultiplayerPatch.timeGone = radlinestate.Value;
 
 
 
+
+static void ApplyServerTimeScale(float scale) {
+#if FULLGAME
+    if (SteamLobbyRecovery.Waiting) return;
+#endif
+    Time.timeScale = scale;
+}
 
 protected override void OnConstructed() {
 ambientLightIntensity.Value = 0.12f;
@@ -413,6 +415,10 @@ public MultiplayerGameRules rules;
 // MUST BE CALLED MANUALLY OR THE CLIENT WOULDNT KNOW WHATS HAPPENING
 internal static StartGameAnnouncementPacket LastStartGameAnnouncementPacket;
 public static void Server_Announce_GAME_START() {
+// A new run can reuse the lobby's players before generation starts.
+foreach (var player in ScavPlayer.ClientIdToPlayerDict.Values) {
+if (player.ServerPlayerState != null) player.ServerPlayerState.finished_worldgen = false;
+}
 
 BattleRoyale.EnsureHostParadise();
 var runpref = (new WorldMP.RunPrefs()).ReadPrefs();
@@ -623,7 +629,7 @@ public static IEnumerator GiveSpawnLocationToPlayer(knetid clientId) {
 double snapshotWait = Time.realtimeSinceStartupAsDouble;
 string snapshotToken = WorldSnapshotTransfer.Token;
 while (clientId != Net.SERVER_CLIENTID && !WorldSnapshotTransfer.SpawnAllowed(clientId)) {
-if (!Net.IsServer || snapshotToken != WorldSnapshotTransfer.Token || WorldSnapshotTransfer.Failed || Time.realtimeSinceStartupAsDouble - snapshotWait > 120) yield break;
+if (!Net.IsServer || snapshotToken != WorldSnapshotTransfer.Token || WorldSnapshotTransfer.Failed || Time.realtimeSinceStartupAsDouble - snapshotWait > BulkSendWindow.TotalSeconds + 120) yield break;
 yield return null;
 }
 #endif
@@ -1086,7 +1092,7 @@ locbody.rb.angularVelocity = 0;
 }
 
 
-if (!DedicatedServer.Active && !Util.IsInWorld() && Multiplayer.rules.AutoContinue) { // menu auto-start for existing hosts
+if (!Net.IsDedicatedServer && !DedicatedServer.Active && !Util.IsInWorld() && Multiplayer.rules.AutoContinue) { // menu auto-start for existing hosts
 
 if (Net.IsServer) { // is server
 
@@ -1174,7 +1180,8 @@ if (!Net.IsRunning) return;
 
 HandleSleepUpdate();
 
-HandleDedicatedServerUpdate();
+// A regular host already advances its menu countdown in Update.
+if (Net.IsDedicatedServer) HandleDedicatedServerUpdate();
 
 }
 
@@ -1276,6 +1283,10 @@ return true;
 }
 
 static void HandleSleepUpdate() {
+#if FULLGAME
+// A reconnect owns the freeze until it restores the previous scale.
+if (LoadReconnect.Detached || LoadReconnect.HoldClientSimulation || SteamLobbyRecovery.Waiting) return;
+#endif
 if (!TrustPermissions.SleepAllowed(ScavPlayer.LocalPlayer) && Util.IsInWoundView()) {
 WoundView.view.sleepTip.tipName = Lang.Get("sleep_is_disabled");
 WoundView.view.sleepTip.tipDesc = Lang.Get("sleep_disabled_desc");
@@ -1284,7 +1295,7 @@ WoundView.view.sleepTip.tipDesc = Lang.Get("sleep_disabled_desc");
 // everyone asleep: vanilla together-sleep timescale (ignores DisableTimeManipulation)
 if (CheckIfEveryoneIsSleeping()) {
 _togetherSleepTimeScale = true;
-Time.timeScale = 25f;
+Time.timeScale = SleepEnergySpeedMult;
 if (PlayerCamera.main != null) {
 PlayerCamera.main.curTimeScale = PlayerCamera.SpeedType.UnconsciousFast;
 }
@@ -1294,12 +1305,12 @@ return;
 ClearTogetherSleepTimeScale();
 }
 
-static void ClearTogetherSleepTimeScale() {
+internal static void ClearTogetherSleepTimeScale() {
 if (!_togetherSleepTimeScale) {
 return;
 }
 _togetherSleepTimeScale = false;
-Time.timeScale = 1f;
+if (Time.timeScale == SleepEnergySpeedMult) Time.timeScale = 1f;
 if (PlayerCamera.main != null && PlayerCamera.main.curTimeScale == PlayerCamera.SpeedType.UnconsciousFast) {
 PlayerCamera.main.curTimeScale = PlayerCamera.SpeedType.Normal;
 }
@@ -1496,12 +1507,6 @@ corpse.animalCorpse = false;
 
 
 public static void Server_AnnounceSeed(IReadOnlyList<knetid> to_who) {
-#if FULLGAME
-if (WorldSnapshotTransfer.SnapshotMode && WorldSnapshotTransfer.Applied) {
-try { WorldSnapshotTransfer.RefreshForLateJoin(); }
-catch (Exception ex) { WorldSnapshotTransfer.Fail(ex.Message); return; }
-}
-#endif
 var writer = Net.CreateWriter(NetmsgId.GenerateWorld_SeedAnnounce);
 writer.Put(WorldGeneration_GenerateWorld_MultiplayerPatch.firstworldgenparams);
 #if FULLGAME
@@ -1512,8 +1517,17 @@ writer.Put(WorldSnapshotTransfer.Token ?? "");
 Net.Server_SendToClientsVeryReliable(writer, to_who);
 foreach (var id in to_who) RecipeProgress.SendShared(id);
 #if FULLGAME
-if (WorldSnapshotTransfer.SnapshotMode && WorldSnapshotTransfer.Applied)
-foreach (var id in to_who) WorldSnapshotTransfer.Send(id);
+// Deliver the generation token before any targeted abort. Otherwise
+// the joining client ignores that abort and waits for a seed until timeout.
+if (WorldSnapshotTransfer.SnapshotMode && WorldSnapshotTransfer.Applied) {
+    byte[] packed;
+    try { packed = WorldSnapshotTransfer.RefreshForLateJoin(); }
+    catch (Exception ex) {
+        foreach (var id in to_who) WorldSnapshotTransfer.RejectJoin(id, ex.Message);
+        return;
+    }
+    foreach (var id in to_who) WorldSnapshotTransfer.Send(id, packed);
+}
 #endif
 
 // WRITER END;
@@ -2026,7 +2040,8 @@ var force = Mathf.Abs(f);
 
 if (
 ScavPlayer.GetBodyFromClientId(clientId) is var body && body != null &&
-body.alive && Util.IsFinite(f) && dir.IsFinite()
+body.alive && body.limbs != null && i < body.limbs.Count() && body.limbs[i] != null &&
+Util.IsFinite(f) && f > body.jumpSpeed && f <= 1000f && dir.IsFinite() && dir.sqrMagnitude <= 1000000f
 ) {
 #if !RELEASE
 Plugin.log.LogWarning($"Server recieved  PlayerImpactDamage {i} {f} {dir}  for plr {clientId}");
@@ -2040,7 +2055,7 @@ DebugHelp.OnNetEvent(limb.transform.position, $"S: Impact {limb.name} force:{for
 Limb_ImpactDamage_MultiplayerPatch.Force(limb, force, dir);
 
 
-if (limb.TryGetNetBody(out var nb) && obj.TryGetBuilding(out var b, out var si) && b.TryGetComponent(out DamagingCrate crate)) {
+if (limb.TryGetNetBody(out var nb) && obj.TryGetBuilding(out var b, out var si) && b != null && KM.DistanceCheck(b.transform.position, limb.transform.position, 12f) && b.TryGetComponent(out DamagingCrate crate)) {
 nb.OnDamageEvent(new BodyDamageEvent(b, nb, force));
 }
 
@@ -2051,14 +2066,10 @@ nb.OnDamageEvent(new BodyDamageEvent(b, nb, force));
 static void ServerReceiver__PlayerTalkerSay(knetid clientId, LiteNetLib.Utils.NetDataReader reader) {
 reader.Get(out knetid speakerId);
 reader.Get(out string msg);
-if (String.IsNullOrEmpty(msg)) {
-return;
-}
-if (!ScavPlayer.TryGetPlayerFromClientId(speakerId, out var plr) || plr == null || plr.netBody == null) {
-if (!ScavPlayer.TryGetPlayerFromClientId(clientId, out plr) || plr == null || plr.netBody == null) {
-return;
-}
-}
+if (!Multiplayer.rules.CharacterYapPublic || String.IsNullOrEmpty(msg) || msg.Length > 1024 ||
+    speakerId != clientId || !ScavPlayer.TryGetPlayerFromClientId(clientId, out var plr) ||
+    plr == null || plr.netBody == null || plr.ServerPlayerState == null ||
+    !plr.ServerPlayerState.Cooldown("talker", 0.1f)) return;
 List<knetid> others = new List<knetid>();
 foreach (knetid id in AllClientIdsExceptHost) {
 if (id != plr.playerId) {
@@ -2107,24 +2118,26 @@ pusher_plr.netBody.Push(target_nb);
 static void ServerReceiver__SetTimeScale(knetid clientId, LiteNetLib.Utils.NetDataReader reader) {
 reader.Get(out ushort sc);
 
-if ((PlayerCamera.SpeedType)sc == PlayerCamera.SpeedType.Paused)
-return;
-
-if (
-Util.IsInWorld() && ScavPlayer.TryGetPlayerFromClientId(clientId, out var plr)
-) {
-Plugin.log.LogInfo($"SetTimeScale: Received SetTimeScale from a client {clientId} {plr.ToString()}  ");
-
-PlayerCamera.main.SetTimeScale((PlayerCamera.SpeedType)sc, true);  // it already does the relay thing
-
-PlayerCamera.main.DoAlert(String.Format(Lang.Get("plr_set_timescale"), plr.playerName, $"{sc}"));
-}
+var speed = (PlayerCamera.SpeedType)sc;
+if (speed != PlayerCamera.SpeedType.Normal && speed != PlayerCamera.SpeedType.Fast &&
+    speed != PlayerCamera.SpeedType.SuperFast && speed != PlayerCamera.SpeedType.Slowmo) return;
+var camera = PlayerCamera.main;
+if (!Net.LiveServer || !Util.IsWorldGenerated() || camera == null || Multiplayer.rules.DisableTimeManipulation ||
+    !ScavPlayer.TryGetPlayerAndBodyFromClientId(clientId, out var plr, out var body) || !body.conscious ||
+    CheckIfEveryoneIsSleeping() || CheckIfAnyoneIsMoving() || camera.curTimeScale == speed) return;
+// Run the regular server rule checks and relay only a permitted change.
+camera.SetTimeScale(speed, false);
+if (camera.curTimeScale == speed && !Net.IsDedicatedServer)
+    camera.DoAlert(String.Format(Lang.Get("plr_set_timescale"), plr.playerName, $"{sc}"));
 }
 
 [ServerReceiver((byte)NetmsgId.SERVER_ClientCharacterSyncUpdate)]
 static void ServerReceiver__ClientCharacterSyncUpdate(knetid clientId, LiteNetLib.Utils.NetDataReader reader) {
 reader = reader.DecompressReader();
 reader.Get(out ClientToServer_NetBodySyncPacket pack);
+
+// Reject before marking the player loaded or advancing the pose window.
+if (!pack.pos.IsFinite() || !pack.targetLookPos.IsFinite() || !((Vector2)pack.velocity).IsFinite()) return;
 
 if (Util.IsWorldGenerated()) {
 if (ScavPlayer.TryGetPlayerAndNetBodyFromClientId(clientId, out var plr, out var pb)) {

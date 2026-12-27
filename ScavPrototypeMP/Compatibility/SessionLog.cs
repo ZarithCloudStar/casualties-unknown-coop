@@ -107,9 +107,11 @@ internal static class SessionLog {
     }
 
     internal static void CleanExit() {
+        bool ownsCleanup = false;
         try {
             lock (gate) {
-                cleanExitRequested = true;
+                if (cleanExitRequested) return;
+                cleanExitRequested = ownsCleanup = true;
                 if (accepting) {
                     pending.Enqueue(new Work { Text = Stamp() + " [SESSION] CLEAN EXIT" });
                     accepting = false;
@@ -120,7 +122,7 @@ internal static class SessionLog {
             // Bounded wait only at shutdown. Normal logging never waits for the worker.
             if (worker != Thread.CurrentThread) worker?.Join(1500);
         } catch { }
-        finally { DeleteLiveReports(); }
+        finally { if (ownsCleanup) DeleteLiveReports(); }
     }
 
     static StreamWriter CreateSession() {

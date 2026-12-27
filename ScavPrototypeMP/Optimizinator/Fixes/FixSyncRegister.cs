@@ -13,7 +13,7 @@ internal static class FixSyncRegister
 	// only when stock returned false. if the registry already has this object, that create succeeded and the false was a lie.
 	internal static void Recover(GameObject obj, ref SyncInfo si, ref bool result)
 	{
-		if (result || obj == null || !Net.IsServer)
+		if (result || obj == null || !Net.LiveServer)
 			return;
 		if (!NetObjectRegistry.SyncRegistry.TryGetValue(obj, out SyncInfo created) || created == null)
 			return;

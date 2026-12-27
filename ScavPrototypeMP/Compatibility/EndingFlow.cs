@@ -142,14 +142,11 @@ internal static partial class EndingFlow {
         else File.Move(temp, FilePath);
     }
 
-    internal static void StampSave(string folder, Body body) {
+    internal static void StampSave(JObject root, Body body) {
         if (!Active || !Net.IsServer) return;
-        string path = Path.Combine(folder, "save.sv");
-        var root = JObject.Parse(SaveSystem.Unzip(File.ReadAllBytes(path)));
         root["endingFlow"] = JObject.FromObject(Capture());
         root["hasCargo"] = body != null && body.hasCargo;
         root["cargoOwner"] = State.cargoOwner;
-        File.WriteAllBytes(path, SaveSystem.Zip(root.ToString(Formatting.None)));
         Persist();
     }
 

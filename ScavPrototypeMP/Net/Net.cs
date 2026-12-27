@@ -126,6 +126,18 @@ public bool HasPing => pingMs >= 0;
     // 构建不同 + 房主开了文件校验 => 一定会被踢，列表里就不要让人白点。
     public bool JoinWillBeHashRejected => BuildDiffersFromMine && host_hashcheck;
 
+    internal NetPublicServerInfo CopyForHost() {
+        // The live Steam lobby is still managed by KSteam. Server settings
+        // and browser collections must not alias the previous host's info.
+        var copy = (NetPublicServerInfo)MemberwiseClone();
+        copy.modlist = (string[])modlist?.Clone();
+        copy.steamfriends = steamfriends == null ? null : new List<ulong>(steamfriends);
+#if FULLGAME
+        copy.modDetails = modDetails == null ? null : new Dictionary<string, string>(modDetails, modDetails.Comparer);
+#endif
+        return copy;
+    }
+
     public NetPublicServerInfo SetValues() {
         dedicated = Net.IsDedicatedServer;
         haspassword = !String.IsNullOrEmpty(Multiplayer.INPUT_PASSWORD);
@@ -238,7 +250,8 @@ public static class Net {
     public static NetPublicServerInfo MyServerInfo = new NetPublicServerInfo();
     public static NetPublicServerInfo CurrentServerInfo = new NetPublicServerInfo();
 
-    internal static ClientEntityManager ClientEntityManager { get; private set; }
+    internal static LesClientSession ClientLes { get; private set; }
+    internal static ClientEntityManager ClientEntityManager => ClientLes?.Manager;
     internal static ServerEntityManager ServerEntityManager { get; private set; }
     internal static EntityManager EntityManager => ((EntityManager)ClientEntityManager ?? (EntityManager)ServerEntityManager);
 
@@ -426,7 +439,7 @@ public static class Net {
     }
 
     // THIS DOES NOT CHECK THE BAN LIST  !!! BAN LIST IS CHECKED BY THE TRANSPORT, NEAR THIS VALIDATION
-    internal static bool ValidateNewClientHandshake(NetDataReader reader, bool should_validate_name, bool privileged_user, out Multiplayer.IntroductionPlayerInfo userInfo, out string reject_reason, ulong authenticatedSteamId = 0) {
+    internal static bool ValidateNewClientHandshake(NetDataReader reader, bool should_validate_name, out Multiplayer.IntroductionPlayerInfo userInfo, out string reject_reason, ulong authenticatedSteamId = 0) {
         reject_reason = "The server doesn't like you ig.";
         userInfo = new();
         userInfo.userName = "?????????????????????";
@@ -435,7 +448,7 @@ public static class Net {
         try {
 
             try {
-                if (!Multiplayer.ValidateClientConnectIntroductionPacket(reader, ref userInfo, out string deny_reason, should_validate_name, privileged_user, authenticatedSteamId)) {
+                if (!Multiplayer.ValidateClientConnectIntroductionPacket(reader, ref userInfo, out string deny_reason, should_validate_name, authenticatedSteamId)) {
                     reject_reason = ( deny_reason);
                     return false;
                 }
@@ -453,7 +466,7 @@ public static class Net {
 #if FULLGAME
             loadReturner = userInfo.loadReturner != null;
 #endif
-            if (!privileged_user || loadReturner) {
+            {
                 if (
                     ScavPlayer.ClientIdToPlayerDict.Count()
 #if FULLGAME
@@ -515,6 +528,7 @@ public static class Net {
 
 
     internal static void QuiesceForApplicationQuit() {
+        ServerMain.ClearTogetherSleepTimeScale();
         if (GamemodeManager.GetGamemode() is BattleRoyale battle)
             battle.RestoreWarmupGodmode("application quit");
         IsRunning = false;
@@ -530,7 +544,40 @@ public static class Net {
     }
 #endif
 
+    internal static bool ShuttingDown { get; private set; }
+    internal static bool LiveServer => IsRunning && !ShuttingDown && IsServer && ServerEntityManager != null;
+
     static void ShutdownReset(bool keepTransport) {
+        if (ShuttingDown) return;
+        ShuttingDown = true;
+        try { ResetSession(keepTransport); }
+        finally {
+            IsRunning = IsRunningSteam = false;
+            ClientLes = null;
+            ServerEntityManager = null;
+            // A load can start another session before the next offline Tick.
+            CraftCommit.ClearAll();
+            MoveCommit.Clear();
+            ShuttingDown = false;
+            if (!keepTransport) Type = NetType.Client; // cold-start value, not a live role
+            ScavPlayer.LocalPlayer = null;
+            ScavPlayer.BodyToPlayerDict.Clear();
+            ScavPlayer.ClientIdToPlayerDict.Clear();
+            ClientMain.InvalidateGeneration();
+            BagPlace.ForgetSession();
+            if (!keepTransport) {
+                ServerMain.ClearTogetherSleepTimeScale();
+#if FULLGAME
+                WorldSnapshotTransfer.EndSession();
+#endif
+                WorldMP.ClearGenerationState();
+            }
+            NetObjectRegistry.ForgetSession();
+        }
+    }
+
+    static void ResetSession(bool keepTransport) {
+        Body_Start_MultiplayerPatch.RestorePlayerCollisions();
         if (!keepTransport && GamemodeManager.GetGamemode() is BattleRoyale battle)
             battle.RestoreWarmupGodmode("network reset");
 #if FULLGAME
@@ -561,7 +608,7 @@ public static class Net {
                 try { GamemodeManager.DeleteGamemode(); }
                 catch (Exception ex) { log.error($"Could not restore Battle Royale settings during network reset: {ex}"); }
             }
-            ClientEntityManager = null;
+            ClientLes = null;
             ServerEntityManager = null;
 
             RPCManager_Initialize_MultiplayerPatch.QuickReset();
@@ -714,7 +761,7 @@ public static class Net {
 #endif
 
         if (IsClient) {
-            ClientEntityManager = new ClientEntityManager(
+            ClientLes = new LesClientSession(
                 typesMap,
                 new LESKrokNetClientPeer(),
                 (byte)NetmsgId.LiteEntitySystem
@@ -726,8 +773,8 @@ public static class Net {
                 ServerEntitySendRate,
                 ServerSendRate.EqualToFPS
             );
-            // distant objects skip three sends out of four. worldgen queues one more full baseline.
-            ServerEntityManager.ShouldSendEntityDiff = SendBudget.Allow;
+            // LES acknowledges whole snapshots. Skipping even one entity diff can
+            // advance its baseline past a one-time change. Keep the default sender.
             ServerEntityManager.BeforeLogicTick = FixRejoinBaseline.BeforeTick;
 
             ServerEntityManager.AddSingleton<ServerWorldStateSingleton>();
@@ -776,7 +823,7 @@ public static class Net {
                 PendingCharacterAdmission.Tick();
             }
 #endif
-            ClientEntityManager?.Update();
+            ClientLes?.Update();
             // after this frame's physics. the marked object poses ship in the
             // server entity update below.
             if (IsServer) SyncInfoGameObjectTracker.FlushFrameSamples();
@@ -1179,7 +1226,7 @@ public class TransportLiteNetLib : NetTransportBase, INetEventListener {
     void INetEventListener.OnConnectionRequest(ConnectionRequest request) {
         var reader = request.Data;
 
-        var is_rejected = !Net.ValidateNewClientHandshake(reader, true, false, out var userInfo, out string reject_reason);
+        var is_rejected = !Net.ValidateNewClientHandshake(reader, true, out var userInfo, out string reject_reason);
         if (!is_rejected) {
             if (BanList.IsBannedIPName(request.RemoteEndPoint.Address.ToString(), userInfo.userName)) {
                 is_rejected = true;
@@ -1538,6 +1585,8 @@ public static class MyLiteNetLibExtensions {
         */
 
         var compressed = Util.Compress(og);
+        if (compressed.Length > ushort.MaxValue)
+            throw new System.IO.InvalidDataException($"Compressed message exceeds the 16-bit length limit ({compressed.Length} bytes).");
         w2.SetPosition(start_to_ignore); // dont compress the first two bytes cuz its the msg id 
         w2.PutBytesWithLength(compressed);
     }
@@ -1581,7 +1630,10 @@ public static class MyLiteNetLibExtensions {
         }
     }
     public static void Get(this NetDataReader reader, out Vector2[] result) {
+        if (reader.AvailableBytes < sizeof(int)) throw new System.IO.InvalidDataException("Missing Vector2 array length.");
         int length = reader.GetInt();
+        if (length < 0 || length > reader.AvailableBytes / (2 * sizeof(float)))
+            throw new System.IO.InvalidDataException("Invalid Vector2 array length.");
         result = new Vector2[length];
 
         for (int i = 0; i < length; i++) {
@@ -1722,8 +1774,12 @@ public static class MyLiteNetLibExtensions {
             writer.Put((string)value);
 
         // arrays
-        else if (type == typeof(byte[]))
-            writer.Put((byte[])value);
+        else if (type == typeof(byte[])) {
+            var bytes = (byte[])value;
+            if (bytes.Length > ushort.MaxValue)
+                throw new System.IO.InvalidDataException("PutAny byte array exceeds its UInt16 length.");
+            writer.PutBytesWithLength(bytes);
+        }
 
         // Guid
         else if (type == typeof(Guid))

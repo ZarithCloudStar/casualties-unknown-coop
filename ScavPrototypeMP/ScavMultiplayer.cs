@@ -536,6 +536,7 @@ static NetBody selected_person_for_the_fucking_devautoaim_keybind_tging = null;
 #endif
 void Update() {
 
+RPCManager_Initialize_MultiplayerPatch.DispatchEvents();
 Net.DoUpdate();
 #if FULLGAME
 if (LoadReconnect.Waiting) return;
@@ -1310,10 +1311,10 @@ return cn == null ? "" : "\n" + cn;
 }
 
 public static bool ValidateClientConnectIntroductionPacket(NetDataReader reader, ref IntroductionPlayerInfo userInfo, out string deny_reason, bool check_name = true, bool userHasMasterKey = false) =>
-    ValidateClientConnectIntroductionPacket(reader, ref userInfo, out deny_reason, check_name, userHasMasterKey, 0);
+    ValidateClientConnectIntroductionPacket(reader, ref userInfo, out deny_reason, check_name, 0); // Legacy parameter grants no authority.
 
 internal static bool ValidateClientConnectIntroductionPacket(NetDataReader reader, ref IntroductionPlayerInfo userInfo,
-    out string deny_reason, bool check_name, bool userHasMasterKey, ulong authenticatedSteamId) {
+    out string deny_reason, bool check_name, ulong authenticatedSteamId) {
 userInfo.userName = "EMPTY_STRING";
 userInfo.color = Color24.black;
 deny_reason = $"Server broke or some shi ig.";
@@ -1331,13 +1332,13 @@ userInfo.characterSelected = 0;
 }
 
 #if FULLGAME
-// A master key cannot make an incompatible LES layout safe.
+// Require a compatible LES layout for every connection.
 if (Util.GameIsFull() && userInfo.version != Multiplayer.FULL_VERSION_TAG) {
 deny_reason = $"Version mismatch: both peers must use the same build ({Multiplayer.FULL_VERSION_TAG}). 双方必须使用同一个安装包（{Multiplayer.FULL_VERSION_TAG}）。";
 return false;
 }
 #endif
-if (!userHasMasterKey) {
+{
 if (userInfo.version != (Multiplayer.FULL_VERSION_TAG) || userInfo.modlist == null) {
 #if !RELEASE
 if (userInfo.modlist == null)
@@ -1376,8 +1377,8 @@ if (Util.GameIsFull()) {
     }
 }
 #endif
-if (!userHasMasterKey) {
-if (Multiplayer.SERVER_TOGGLE_ENFORCE_MODLIST && !userHasMasterKey) {
+{
+if (Multiplayer.SERVER_TOGGLE_ENFORCE_MODLIST) {
 var hostRequired = GetRequiredModGUIDs();
 var clientRequired = RequiredOnly(userInfo.modlist).ToArray();
 if (!(new HashSet<string>(hostRequired).SetEquals(clientRequired))) {
@@ -1771,6 +1772,17 @@ public static void ApplyGameRules() {
 
 Limb.dislocationHealSpeed = OG_dislocationHealSpeed + OG_dislocationHealSpeed * rules.AdditionalHealthRegen;
 Limb.boneHealSpeed = OG_boneHealSpeed + OG_boneHealSpeed * rules.AdditionalHealthRegen;
+RefreshRuleSettings();
+}
+
+internal static void RestoreSinglePlayerRules() {
+rules = new MultiplayerGameRules();
+Limb.dislocationHealSpeed = OG_dislocationHealSpeed;
+Limb.boneHealSpeed = OG_boneHealSpeed;
+RefreshRuleSettings();
+}
+
+static void RefreshRuleSettings() {
 
 foreach (var fld in typeof(MultiplayerGameRules).GetFields()) {
 //GUI.Label(new Rect(20, newy, 200, elsize), $"{fld.Name} [{fld.FieldType.Name}] // current: {fld.GetValue(KrokoshaScavMultiplayerComponent.rules)}");
@@ -2237,7 +2249,7 @@ log.error("remove the intro yapping -> \n" + e.ToString());
 
 
 
-if (PlayerCamera.main?.body != null && !Net.IsDedicatedServer) {
+if (Net.IsRunning && !Net.IsDedicatedServer && ScavPlayer.LocalPlayer != null && PlayerCamera.main?.body != null) {
 ScavPlayer.BodyToPlayerDict[PlayerCamera.main.body] = ScavPlayer.LocalPlayer;
 }
 

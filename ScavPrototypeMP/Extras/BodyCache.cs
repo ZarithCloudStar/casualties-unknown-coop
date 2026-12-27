@@ -74,8 +74,7 @@ internal static class BodyCache
 		bool fullgame = Util.GameIsFull();
 		foreach (CodeInstruction code in instructions)
 		{
-			// Together and the optimizer both install this patch class. Harmony
-			// can supply the output of the earlier instance on a later pass.
+			// A retry after a partial patch failure can see the earlier rewrite.
 			if (fullgame && code.Calls(call))
 				found = true;
 			if (!found && (code.opcode == OpCodes.Callvirt || (fullgame && code.opcode == OpCodes.Call)) && code.operand is MethodInfo site

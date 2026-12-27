@@ -105,31 +105,37 @@ internal static class ItemUpdateInator
     // one line per id, right when the entity is born or freed. not folded into the 10s dump.
     internal static void SyncCreate(SyncInfo si)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         SyncLife("create", si);
     }
 
     internal static void SyncDestroy(SyncInfo si)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         SyncLife("destroy", si);
     }
 
     internal static void BodyCreate(SyncBody body)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         EntityLife("create", "body", body, BodyDetail(body));
     }
 
     internal static void BodyDestroy(SyncBody body)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         EntityLife("destroy", "body", body, BodyDetail(body));
     }
 
     internal static void PlayerCreate(BasePlayer player)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         EntityLife("create", "player", player, PlayerDetail(player));
     }
 
     internal static void PlayerDestroy(BasePlayer player)
     {
+        if (!ForceVerbose && !Multiplayer.verbose) return;
         EntityLife("destroy", "player", player, PlayerDetail(player));
     }
 

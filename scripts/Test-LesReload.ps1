@@ -1,3 +1,4 @@
+param([string]$GamePath = 'build/feedback-refs', [switch]$BeforeBaseline)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 Add-Type -Path "$PSHOME\Microsoft.CodeAnalysis.dll"
@@ -21,13 +22,17 @@ $paths = @(
     "$repo\libs\dlls\LiteNetLib.dll"
     "$repo\libs\dlls\LiteEntitySystem.dll"
 )
-$harmonyDir = 'D:\steam\steamapps\common\Casualties Unknown\BepInEx\core'
+$harmonyDir = (Resolve-Path (Join-Path $GamePath 'BepInEx/core')).Path
 $paths += Join-Path $harmonyDir '0Harmony.dll'
 foreach ($path in $paths) {
     [Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath($path) | Out-Null
     $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path))
 }
-$sources = @("$repo\ScavPrototypeMP\Net\LesStateValidation.cs", "$PSScriptRoot\LesReloadTests\Program.cs")
+$sources = @(
+    "$repo\ScavPrototypeMP\Net\LesStateValidation.cs"
+    "$repo\ScavPrototypeMP\Net\LesClientSession.cs"
+    "$PSScriptRoot\LesReloadTests\Program.cs"
+)
 $parseOptions = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithPreprocessorSymbols([string[]]@('FULLGAME'))
 $trees = [Microsoft.CodeAnalysis.SyntaxTree[]]@(
     $sources | ForEach-Object {
@@ -40,7 +45,11 @@ $output = [IO.MemoryStream]::new()
 try {
     $result = $compilation.Emit($output)
     if (!$result.Success) { throw ($result.Diagnostics -join [Environment]::NewLine) }
-    [Reflection.Assembly]::Load($output.ToArray()).EntryPoint.Invoke($null, $null)
+    $previous = $env:CT_TEST_PREBASELINE
+    try {
+        $env:CT_TEST_PREBASELINE = if ($BeforeBaseline) { '1' } else { '0' }
+        [Reflection.Assembly]::Load($output.ToArray()).EntryPoint.Invoke($null, $null)
+    } finally { $env:CT_TEST_PREBASELINE = $previous }
 } finally {
     $output.Dispose()
 }

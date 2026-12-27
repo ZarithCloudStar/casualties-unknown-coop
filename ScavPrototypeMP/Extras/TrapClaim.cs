@@ -882,15 +882,6 @@ return booms[i];
 return null;
 }
 
-static Boom LatestBoom() {
-float now = Time.unscaledTime;
-for (int i = booms.Count - 1; i >= 0; i--) {
-if (booms[i].until >= now)
-return booms[i];
-}
-return null;
-}
-
 static void ConsumeMine(MineScript mine, knetid id) {
 mine.pressed = true;
 mine.exploded = true;
@@ -1748,8 +1739,15 @@ if (mask == 0)
 return false;
 if (!NetObjectRegistry.TryGetSyncInfo(id, out var si) || si.go == null || !si.go.TryGetComponent<GunmineScript>(out var gun))
 return false;
-if (gun.cooldown > 0f)
-return false;
+// Vanilla trigger is a one-unit ray. Allow for the replicated body's latency.
+if (si.IsDestroyed || !gun.isActiveAndEnabled || gun.cooldown > 0f || !nb.body.alive ||
+    !KM.DistanceCheck(gun.transform.position, nb.body.transform.position, 8f)) return false;
+bool aligned = false;
+Each(nb.body, mask, limb => {
+    Vector2 delta = limb.transform.position - gun.transform.position;
+    if (delta.sqrMagnitude <= 64f && Vector2.Dot(delta, gun.transform.up) >= -2f) aligned = true;
+});
+if (!aligned) return false;
 gun.cooldown = 6f;
 gun.didReload = false;
 PlayGun(gun);
@@ -1765,15 +1763,18 @@ return true;
 }
 
 static bool AcceptBoom(knetid id, NetBody nb, ushort mask) {
+if (id.id == 0 || !nb.body.alive) return false;
 var boom = FindBoom(id);
 if (boom == null && id.id != 0 && NetObjectRegistry.TryGetSyncInfo(id, out var si) && si.go != null && si.go.TryGetComponent<MineScript>(out var mine) && !mine.exploded) {
+if (si.IsDestroyed || !mine.isActiveAndEnabled ||
+    !KM.DistanceCheck(mine.transform.position, nb.body.transform.position, 8f)) return false;
 ConsumeMine(mine, id);
 boom = FindBoom(id);
 }
-if (boom == null)
-boom = LatestBoom();
-if (boom == null)
-return false;
+// A remote explosion must match this specific server event, even if
+// another mine exploded during the same latency window.
+if (boom?.param == null || !KM.DistanceCheck(boom.param.position, nb.body.transform.position,
+    (mask == 0 ? Mathf.Min(4f, boom.param.range) : boom.param.range) + 4f)) return false;
 if (!boom.who.Add(nb.netId.id))
 return false;
 if (mask == 0) {
@@ -1786,7 +1787,10 @@ mask |= (ushort)(1 << i);
 i++;
 }
 }
-Each(nb.body, mask, limb => ApplyBoomLimb(limb, boom.param, false));
+Each(nb.body, mask, limb => {
+    if (KM.DistanceCheck(boom.param.position, limb.transform.position, boom.param.range + 4f))
+        ApplyBoomLimb(limb, boom.param, false);
+});
 Publish(nb);
 return true;
 }
@@ -1841,6 +1845,7 @@ return !TrapClaim.SkipRemote(collision.collider);
 [HarmonyPatch(typeof(MineScript), nameof(MineScript.Update))]
 static class MineScript_Update_TrapClaim {
 static void Prefix(MineScript __instance) {
+if (!Net.IsRunning) return;
 if (Net.IsClient)
 TrapClaim.TickMine(__instance);
 if (!Net.IsServer || !__instance.pressed || __instance.exploded)

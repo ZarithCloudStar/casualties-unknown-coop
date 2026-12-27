@@ -396,6 +396,19 @@ public class NetObjectRegistry : CasualtiesTogetherSingleton {
 
 
 
+    internal static void ForgetSession() {
+        try {
+            foreach (var pair in SyncRegistry) {
+                if (pair.Key != null && pair.Key.TryGetComponent(out SyncInfoGameObjectTracker tracker)
+                    && ReferenceEquals(tracker.syncInfo, pair.Value)) tracker.syncInfo = null;
+            }
+        } finally {
+            SyncRegistry.Clear();
+            NetIdToSyncInfoDict.Clear();
+            LostObjects.Clear();
+        }
+    }
+
     public static void UnregisterAllObjects() {
 #if !RELEASE
         if (log.verbose) Plugin.log.LogWarning($"Called UnregisterAllObjects ");
@@ -667,6 +680,7 @@ public class NetObjectRegistry : CasualtiesTogetherSingleton {
 
     // call this in Start of any entity that needs to be synced
     public static void NewGO(GameObject obj) {
+        if (!Net.IsRunning || Net.ShuttingDown || Net.EntityManager == null || obj == null) return;
 #if FULLGAME
         if (Net.IsClient && EndingLabObjects.Keep(obj)) return;
 #endif
@@ -1003,6 +1017,7 @@ public class NetObjectRegistry : CasualtiesTogetherSingleton {
         return false;
     }
     public static bool TryGetSyncInfoOrRegister(Component obj, out SyncInfo si) {
+        if (!Net.IsRunning || Net.ShuttingDown || Net.EntityManager == null || obj == null) { si = null; return false; }
         if (SyncRegistry.TryGetValue(obj.gameObject, out si)) {
             return true;
         }
@@ -1013,6 +1028,7 @@ public class NetObjectRegistry : CasualtiesTogetherSingleton {
         return created;
     }
     public static bool TryGetSyncInfoOrRegister(GameObject obj, out SyncInfo si) {
+        if (!Net.IsRunning || Net.ShuttingDown || Net.EntityManager == null || obj == null) { si = null; return false; }
         if (SyncRegistry.TryGetValue(obj, out si)) {
             return true;
         }
@@ -1094,6 +1110,7 @@ public class NetObjectRegistry : CasualtiesTogetherSingleton {
 
 
     public static SyncInfo Server_EnsureItemIsNetworkRegistered(GameObject go) {
+        if (!Net.LiveServer || go == null) return null;
         try {
             if (SyncRegistry.TryGetValue(go, out var v) && v != null && !v.IsDestroyed) {
                 return v;

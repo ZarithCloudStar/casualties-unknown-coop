@@ -42,6 +42,7 @@ internal static class FlightEvidence {
     private static readonly Dictionary<int, bool> SeenLoose = new();
 
     internal static void Arm(Item item, string how) {
+        if (!log.verbose) return;
         if (!Net.IsRunning || item == null) {
             return;
         }
@@ -92,6 +93,7 @@ internal static class FlightEvidence {
 
     // the frame a copy leaves its parent. covers a throw or drop this machine did not run itself.
     internal static void NoteLoose(Item item) {
+        if (!log.verbose) return;
         if (item == null) {
             return;
         }

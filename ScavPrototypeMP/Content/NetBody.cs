@@ -144,6 +144,7 @@ attackerBuildingId = evil.id;
 
 
 public class NetBody : MonoBehaviour {
+internal float lastGunAngle;
 internal PoseWindow poseWindow;
 public static implicit operator Body(NetBody nb) => nb.body;
 
@@ -1157,6 +1158,12 @@ nb.ApplyNameAndColor(name, nb.color);
 
 return nb;
 }
+static bool CurrentSpectator(ScavPlayer player, Body body, object session, WorldGeneration world) =>
+    Net.IsRunning && Net.IsServer && Util.IsInWorld() && world != null && world == WorldGeneration.world &&
+    session != null && ReferenceEquals(session, Net.ServerEntityManager) &&
+    player != null && body != null && player.body == body &&
+    ScavPlayer.TryGetPlayerFromClientId(player.playerId, out var current) && current == player;
+
 internal static NetBody CreateNewPlayerCharacter(ScavPlayer plr, SyncBody sb = null) {
 if (plr.body == null) {
 var had_sb = sb != null;
@@ -1205,13 +1212,14 @@ plr.body.heartRate = 0;
 plr.body.bloodOxygen = 0;
 plr.body.bloodPressure = 0;
 MedicalSync.Server_QueueSendCharacterHealth(nb, true);
-Util.CallLambdaWhen(() => {
-if (!Util.IsInWorld()) {
-return true; // break out if not in world
-}
-return plr.ServerPlayerState.is_loaded_in; // trigger only when fully loaded in
-}, () => {
+var spectatorSession = Net.ServerEntityManager;
+var spectatorWorld = WorldGeneration.world;
+var spectatorBody = plr.body;
+bool StillCurrent() => CurrentSpectator(plr, spectatorBody, spectatorSession, spectatorWorld);
+Util.CallLambdaWhen(() => !StillCurrent() || plr.ServerPlayerState?.is_loaded_in == true, () => {
+if (!StillCurrent()) return;
 Util.DelayCallLambda(1, () => {
+if (!StillCurrent() || plr.ServerPlayerState?.is_loaded_in != true) return;
 Multiplayer.Server_SendSimpleMessageToOneClient(NetmsgId.CLIENT_forcespectator, plr.playerId);
 string alert = endLab && !hasSuitcase
 ? "Late join into Ending Lab — spectator only (no suitcase)."
@@ -1708,6 +1716,9 @@ moveDir = (SByteScalarVec2)body.moveDir;
 
 // check if can friendly fire
 public bool CanAttackThisGuy(Body target) {
+if (target == null || target == body) { // suicide bypasses this function anyway
+return false;
+}
 var targetnpc = target.GetComponent<NetBody>();
 if (targetnpc != null) { // dont damage the piggybackers or carriers
 if (carrying_person == targetnpc) {
@@ -1721,9 +1732,6 @@ if (!target.alive) { // ignore the friendly fire since we're doing cannibalizm n
 return true;
 }
 if (!Multiplayer.rules.PVP) {
-return false;
-}
-if (target == body) { // suicide bypasses this function anyway
 return false;
 }
 if (targetnpc != null) { // dont damage the piggybackers or carriers

@@ -53,6 +53,7 @@ internal static class OwnerPipe {
         int inCount, outCount, queuedBytes;
         byte[] incoming;
         internal bool Closed { get; private set; }
+        internal bool CanSendBulk => !Closed && BulkSendWindow.HasRoom(outgoing.Count, queuedBytes);
 
         internal Channel(TcpClient tcp) {
             this.tcp = tcp;
@@ -154,6 +155,7 @@ internal static class OwnerPipe {
         }
         internal int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
         internal bool HasPeer => channel != null;
+        internal bool CanSendBulk => failure == null && expected == Kind.Data && channel?.CanSendBulk == true;
         internal bool IsBound(knetid id) => playerId.HasValue && playerId.Value == id;
 
         internal void Tick() {
@@ -205,7 +207,7 @@ internal static class OwnerPipe {
                 Reject("The dedicated lobby or its owner identity is unavailable.");
                 return false;
             }
-            if (!Net.ValidateNewClientHandshake(new NetDataReader(data), true, false, out var intro, out string reason, steamId)) {
+            if (!Net.ValidateNewClientHandshake(new NetDataReader(data), true, out var intro, out string reason, steamId)) {
                 Reject(reason);
                 return false;
             }

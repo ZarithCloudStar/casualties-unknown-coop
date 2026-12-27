@@ -128,6 +128,7 @@ public static Sprite arrowicon;
 public static Sprite healicon;
 public static Sprite circlething;
 public static Sprite voicechaticon;
+internal static readonly Sprite[] voiceLevels = new Sprite[5];
 
 public static Sprite cpr_button_icon;
 
@@ -162,6 +163,9 @@ arrowicon = LoadSprite("arrow.png");
 circlething = LoadSprite("circlething.png");
 
 voicechaticon = LoadSprite("voicechaticon.png");
+for (int i = 0; i < voiceLevels.Length; i++) {
+    voiceLevels[i] = LoadSprite($"voicechaticon{i}.png");
+}
 
 healicon = LoadSprite("healicon.png");
 alttab = LoadSprite("alttab.png");

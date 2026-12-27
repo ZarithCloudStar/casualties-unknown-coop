@@ -17,10 +17,8 @@ internal static class FixUtilDecompress
 	// this file's counters on the 10s report.
 	internal static string Evidence() => "gunzip=" + Hits;
 
-	// false runs stock Util.Decompress, including when the bytes are not gzip.
 	static bool Prefix(byte[] compressed_data, ref byte[] __result) => !Try(compressed_data, out __result);
 
-	// a failed inflate returns false on purpose so stock can try. inflateDecline counts those.
 	internal static bool Try(byte[] compressed, out byte[] result)
 	{
 		result = null;
@@ -36,20 +34,20 @@ internal static class FixUtilDecompress
 				if (!ResettableDeflate.TryInflateGzip(compressed, CompressPool.GzipDecOut))
 				{
 					CompressPool.InflateDecline++;
-					return false;
+					throw new System.IO.InvalidDataException("Invalid or oversized compressed payload.");
 				}
 				result = CompressPool.CopyExact(CompressPool.GzipDecOut);
 				Hits++;
 				return true;
 			}
-			catch (Exception ex)
-			{
-				CompressPool.Note(ex);
-				return false;
-			}
 			finally
 			{
 				CompressPool.GzipBusy = false;
+				var buffer = CompressPool.GzipDecOut;
+				if (buffer.Capacity > 1024 * 1024) {
+					buffer.SetLength(0);
+					buffer.Capacity = 4096;
+				}
 			}
 		}
 		finally

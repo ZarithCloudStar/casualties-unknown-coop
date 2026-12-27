@@ -63,7 +63,7 @@ internal static class ChangeSync
 	// host only. NewGO starts sync. an object that is already registered is left to LiteEntitySystem.
 	internal static void Note(GameObject go)
 	{
-		if (go == null || !Net.IsServer)
+		if (go == null || !Net.LiveServer)
 			return;
 
 		try

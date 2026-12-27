@@ -378,13 +378,6 @@ static void _GUI_RenderServerBrowser(Rect r) {
 
 
 
-            var i_am_privileged_user_idc_bout_passwords =
-#if DEBUG
-            true;
-#else
-            KSteam.Loaded && KnownPersons.IsSteamUserPrivileged(KSteam.GetLocalUserSteamID().m_SteamID);
-#endif
-
             GUI.skin.label.alignment = TextAnchor.MiddleCenter;
 
 
@@ -575,7 +568,7 @@ static void _GUI_RenderServerBrowser(Rect r) {
                                 rowH++;
                                 {
                                     {
-                                        GUI.enabled = og_enabled && (!Multiplayer.IsNetworkActiveOrIsInGame()) && (lobby.IsJoinable() || i_am_privileged_user_idc_bout_passwords);
+                                        GUI.enabled = og_enabled && (!Multiplayer.IsNetworkActiveOrIsInGame()) && lobby.IsJoinable();
                                         if (
                                             GUILayout.Button(
                                                 Lang.Get(lobby.latejoinspectate ? "mmsb_lobbyjoinspectate" : "mmsb_lobbyjoin")

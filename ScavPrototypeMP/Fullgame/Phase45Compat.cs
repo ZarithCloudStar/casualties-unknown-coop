@@ -543,7 +543,7 @@ static class LaserDroneScript_Transition_HostAuth_MultiplayerPatch {
 
     static bool Prefix(LaserDroneScript __instance, MethodBase __originalMethod, out bool __state) {
         __state = __instance.open;
-        if (Net.IsClient)
+        if (Net.IsRunning && Net.IsClient)
             return false;
         return !Net.IsRunning || !__instance.hidden
             || __originalMethod.Name != nameof(LaserDroneScript.Open)

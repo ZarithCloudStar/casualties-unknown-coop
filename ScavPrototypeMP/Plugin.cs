@@ -178,18 +178,6 @@ namespace Together {
             //log = BepInEx.Logging.Logger.CreateLogSource("Krokosha_MP_CU");
             // Multiplayer Co-op Mod for Casualties: Unknown
 
-#if FULLGAME
-            try {
-                UnlockAllCharacters.Init();
-            } catch (Exception e) {
-                log.LogError("UNLOCK: init failed: " + e.ToString());
-            }
-#endif
-
-
-
-
-
             try {
                 Awake_Stage1(); // that later calls stage 2
             } catch (Exception e) {
@@ -209,22 +197,6 @@ namespace Together {
                 log.LogError("PlayerPrefs: FORCE_DISABLE_MP_MOD: LOADING: " + e.ToString());
             }
             CheckCommandlineArgsForThisMod();
-            if (!DedicatedServer.Initialize(cmd_start__is_dedicated_server)) return;
-            SessionLogGame.Start();
-#if FULLGAME
-            HeadlessLaunch.Configure(Config);
-#endif
-
-            if (!DedicatedServer.Active) {
-                try {
-                    PlayerPrefsExtended.SetBool(FORCEDISABLE_PLAYERPREF_KEY, FORCE_DISABLE_MP_MOD);
-                    PlayerPrefs.Save();
-                    PlayerPrefsExtended.SetBool("KrokoshaCasualtiesMP_FORCE_DISABLE_MP_MOD", true);
-                } catch (Exception e) {
-                    log.LogError("PlayerPrefs: FORCE_DISABLE_MP_MOD: SAVING: " + e);
-                }
-            }
-
             try {
                 Lang.InternalLoadLocale();
             } catch (Exception e) {
@@ -245,6 +217,30 @@ namespace Together {
                 }
                 return;
             }
+
+            if (!DedicatedServer.Initialize(cmd_start__is_dedicated_server)) return;
+            SessionLogGame.Start();
+#if FULLGAME
+            HeadlessLaunch.Configure(Config);
+#endif
+
+            if (!DedicatedServer.Active) {
+                try {
+                    PlayerPrefsExtended.SetBool(FORCEDISABLE_PLAYERPREF_KEY, FORCE_DISABLE_MP_MOD);
+                    PlayerPrefs.Save();
+                    PlayerPrefsExtended.SetBool("KrokoshaCasualtiesMP_FORCE_DISABLE_MP_MOD", true);
+                } catch (Exception e) {
+                    log.LogError("PlayerPrefs: FORCE_DISABLE_MP_MOD: SAVING: " + e);
+                }
+            }
+
+#if FULLGAME
+            try {
+                UnlockAllCharacters.Init();
+            } catch (Exception e) {
+                log.LogError("UNLOCK: init failed: " + e.ToString());
+            }
+#endif
 
             Awake_Stage2();
         }
@@ -314,8 +310,9 @@ namespace Together {
             if (!stepCapEnabled)
                 RestoreMaximumDeltaTime();
 
+            var installed = new HashSet<Type>();
             try {
-                DoHarmonyPatchAll(harmony);
+                DoHarmonyPatchAll(harmony, installed);
             } catch (Exception e) {
                 Together.log.error($"Plugin {MyPluginInfo.PLUGIN_GUID} {Plugin.FULL_MOD_VERSION} failed to load! Make sure you have correct version!\n\n{e}\n");
                 LoadErrorNotifier.errorstr += "\n" + e.ToString();
@@ -402,7 +399,7 @@ namespace Together {
 
 
             try {
-                OptimizerMain.Install();
+                OptimizerMain.Install(installed);
             } catch (Exception e) {
                 log.LogError(e);
             }
@@ -412,7 +409,7 @@ namespace Together {
         }
 
 
-        void DoHarmonyPatchAll(Harmony harmony) {
+        void DoHarmonyPatchAll(Harmony harmony, HashSet<Type> installed) {
             var patchTypes = GetHarmonyPatchesInNamespaces("Together", "CasualtiesMultiplayerAPI", "CasualtiesTogetherUtils");
             //harmony.PatchAll(); // i can do later: harmony.UnpatchSelf();
 
@@ -423,6 +420,7 @@ namespace Together {
 
                 try {
                     harmony.PatchAll(patch);
+                    installed.Add(patch);
                 } catch (Exception ex) {
                     if (isLocalWalkPatch) {
                         stepCapEnabled = false;
@@ -1310,7 +1308,7 @@ namespace Together {
             FrameBuckets.Add(FrameBuckets.IdTick, tick);
             ChunkSleep.Tick();
             HostPhysProbe.Tick();
-            BagSleep.Tick();
+            if (Net.IsRunning) BagSleep.Tick();
             OptimizerMain.Tick();
         }
 

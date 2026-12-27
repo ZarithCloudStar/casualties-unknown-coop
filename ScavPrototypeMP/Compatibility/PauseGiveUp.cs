@@ -5,6 +5,23 @@ using System.Reflection.Emit;
 
 namespace Together;
 
+// SelfDestructSequence acts on PlayerCamera.body, which during spectating is
+// the watched player's body. The normal (chipped) quit path calls
+// StartSelfDestruct directly, not through PauseGiveUp.GiveUp.
+[HarmonyPatch(typeof(PlayerCamera), nameof(PlayerCamera.StartSelfDestruct))]
+internal static class PlayerCamera_SelfDestructSpectatorGuard {
+    static bool Prefix(PlayerCamera __instance) {
+        if (!Net.IsRunning) return true;
+        if (UIInGame.SpectatorModeActive) UIInGame.StopSpectatorMode();
+        Body localBody = ScavPlayer.LocalPlayer?.body;
+        if (localBody == null || __instance.body != localBody) {
+            log.warn($"[selfdestruct] refused: camera body {__instance.body?.name ?? "null"} is not local");
+            return false;
+        }
+        return true;
+    }
+}
+
 // Keep vanilla's four confirmation clicks, but never leave the room here.
 [HarmonyPatch(typeof(PauseHandler), nameof(PauseHandler.TryQuit))]
 internal static class PauseGiveUp {
@@ -25,6 +42,15 @@ internal static class PauseGiveUp {
         if (!Net.IsRunning) { camera.ToMainMenu(); return; }
         if (SandboxHostExit(camera)) return;
         if (ScavPlayer.LocalPlayer?.IsAlive() != true || camera.selfDestructActive) return;
+        Body localBody = ScavPlayer.LocalPlayer?.body;
+        if (localBody == null) return;
+        // SelfDestructSequence operates on PlayerCamera.body. While dead or
+        // unconscious and spectating, that is someone else's body.
+        if (UIInGame.SpectatorModeActive) UIInGame.StopSpectatorMode();
+        if (camera.body != localBody) {
+            log.warn($"[selfdestruct] refused: camera body {camera.body?.name ?? "null"} is not local {localBody.name}");
+            return;
+        }
         if (PauseHandler.paused) PauseHandler.TogglePause();
         camera.StartSelfDestruct();
     }

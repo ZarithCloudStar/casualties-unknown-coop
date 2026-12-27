@@ -1044,12 +1044,12 @@ public static string UnitsDistance(float meters) {
             if (x > endx) {
                 var g = x;
                 x = endx;
-                endx = x;
+                endx = g;
             }
             if (y > endy) {
                 var g = y;
                 y = endy;
-                endy = y;
+                endy = g;
             }
 
             x = Math.Max(x, 0);
@@ -1445,7 +1445,7 @@ public static string UnitsDistance(float meters) {
         float minY = campos.y - hh + bounds.y;
         float maxY = campos.y + hh - bounds.y;
 
-        return pos.x.IsInRange(minX, maxX) && pos.y.IsInRange(minX, maxX);
+        return pos.x.IsInRange(minX, maxX) && pos.y.IsInRange(minY, maxY);
     }
     public static Vector2 ClampWorldPositionToCameraView(Vector2 pos) {
         return ClampWorldPositionToCameraView(pos, Vector2.zero);
@@ -1825,11 +1825,7 @@ public static string UnitsDistance(float meters) {
     public static byte[] Decompress(byte[] compressed_data) {
         if (KrokV5Optimization.FixUtilDecompress.Try(compressed_data, out byte[] pooled))
             return pooled;
-        using var inputstream = new MemoryStream(compressed_data);
-        using var gzipstream = new GZipStream(inputstream, CompressionMode.Decompress);
-        using var outputstream = new MemoryStream();
-        gzipstream.CopyTo(outputstream);
-        return outputstream.ToArray();
+        return KrokV5Optimization.ResettableDeflate.Decode(compressed_data, gzip: true);
     }
 
 
@@ -1846,11 +1842,7 @@ public static string UnitsDistance(float meters) {
     public static byte[] DecompressDeflate(byte[] compressed_data) {
         if (KrokV5Optimization.FixUtilDecompressDeflate.Try(compressed_data, out byte[] pooled))
             return pooled;
-        using var inputstream = new MemoryStream(compressed_data);
-        using var gzipstream = new DeflateStream(inputstream, CompressionMode.Decompress);
-        using var outputstream = new MemoryStream();
-        gzipstream.CopyTo(outputstream);
-        return outputstream.ToArray();
+        return KrokV5Optimization.ResettableDeflate.Decode(compressed_data, gzip: false);
     }
 
 

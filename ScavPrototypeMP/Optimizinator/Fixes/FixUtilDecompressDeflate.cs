@@ -17,10 +17,8 @@ internal static class FixUtilDecompressDeflate
 	// this file's counters on the 10s report.
 	internal static string Evidence() => "inflate=" + Hits + " inflateDecline=" + CompressPool.InflateDecline;
 
-	// false runs stock Util.DecompressDeflate.
 	static bool Prefix(byte[] compressed_data, ref byte[] __result) => !Try(compressed_data, out __result);
 
-	// raw deflate, not gzip. a bad payload falls through to stock.
 	internal static bool Try(byte[] compressed, out byte[] result)
 	{
 		result = null;
@@ -36,20 +34,20 @@ internal static class FixUtilDecompressDeflate
 				if (!ResettableDeflate.TryInflateRaw(compressed, CompressPool.DeflateDecOut))
 				{
 					CompressPool.InflateDecline++;
-					return false;
+					throw new System.IO.InvalidDataException("Invalid or oversized compressed payload.");
 				}
 				result = CompressPool.CopyExact(CompressPool.DeflateDecOut);
 				Hits++;
 				return true;
 			}
-			catch (Exception ex)
-			{
-				CompressPool.Note(ex);
-				return false;
-			}
 			finally
 			{
 				CompressPool.DeflateBusy = false;
+				var buffer = CompressPool.DeflateDecOut;
+				if (buffer.Capacity > 1024 * 1024) {
+					buffer.SetLength(0);
+					buffer.Capacity = 4096;
+				}
 			}
 		}
 		finally

@@ -680,7 +680,10 @@ return chunkdata;
 [ClientReceiver((byte)NetmsgId.CLIENT_WorldFluidTilemapChunk)]
 static void ClientReceiver_WorldFluidTilemapChunk(knetid _, LiteNetLib.Utils.NetDataReader reader) {
 
-if (FluidManager.main == null || fluid == null) {
+#if FULLGAME
+if (WorldSnapshotTransfer.BlockClientObjects) return;
+#endif
+if (world == null || instantiatingWorld || FluidManager.main == null || fluid == null) {
 return;
 }
 
@@ -696,11 +699,13 @@ cornersyncchunk_y
 //if (DebugHelp._DEV_VISUALISE_NET_EVENTS) DebugHelp.OnNetEvent(WorldGeneration.world.BlockToWorldPos(blockorigin), $"C: Received fluid chunk {cornersyncchunk_x},{cornersyncchunk_y}");
 
 var f = fluid;
-
+if (blockorigin.x + SYNCCHUNK_TILESIZE > f.GetLength(0) ||
+    blockorigin.y + SYNCCHUNK_TILESIZE > f.GetLength(1)) return;
 
 reader.Get(out byte[] compressed_chunkarray);
 
 var chunkarray = Util.DecompressDeflate(compressed_chunkarray);
+if (chunkarray == null || chunkarray.Length != SYNCCHUNK_TILESIZE * SYNCCHUNK_TILESIZE) return;
 int i = 0;
 for (int y = 0; y < SYNCCHUNK_TILESIZE; y++) {
 for (int x = 0; x < SYNCCHUNK_TILESIZE; x++) {

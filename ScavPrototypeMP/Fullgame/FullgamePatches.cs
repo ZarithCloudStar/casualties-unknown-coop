@@ -144,6 +144,9 @@ static class GuardSpawner_MultiplayerPatch {
         }
 
         void Update() {
+            // This tracker replaces GuardSpawner.Update, so the vanilla
+            // Update prefix cannot enforce the settlement lock here.
+            if (!Net.IsRunning || (EndingFlow.Active && EndingFlow.SettlementLocked)) return;
             if ((bool)EndLabScript.instance && EndLabScript.instance.doingEscape) {
                 og.openProgress += Time.deltaTime;
             }

@@ -14,7 +14,7 @@ namespace Together
     internal static class TransferArchive
     {
         internal const int MaxBytes = 64 * 1024 * 1024;
-        internal const int MaxExpanded = 128 * 1024 * 1024;
+        internal const int MaxExpanded = 32 * 1024 * 1024;
         internal const int MaxSaveJson = 16 * 1024 * 1024;
         internal const string FreshHostKey = "TRANSFER_FRESH_HOST";
         private static readonly string[] WorldFiles = { "world_tiles.bin", "world_fluid.bin", "world_objects.bin", "qol_worldgen_state.txt", "ending_flow.json", "character_choices.txt" };
@@ -108,6 +108,16 @@ namespace Together
                 {
                     Write(zip, "mp_rules.json", System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(rules)));
                     long total = 0, jsonTotal = 0;
+                    // NormalizeSource replaces the working directory with this archive.
+                    // CharacterRunMemory needs the run seed and per-player chip bindings on both hosts.
+                    const string choices = "character_choices.txt";
+                    string bindings = Path.Combine(root, choices);
+                    if (File.Exists(bindings))
+                    {
+                        total = new FileInfo(bindings).Length;
+                        if (total > MaxExpanded) throw new InvalidDataException("Character choices too large.");
+                        Write(zip, choices, File.ReadAllBytes(bindings));
+                    }
                     foreach (string id in ids)
                     {
                         string path = Path.Combine(root, id, "save.sv");
@@ -244,7 +254,7 @@ namespace Together
                         && PlayerDirectory(name.Substring(0, name.Length - 8));
                     if ((!player && name != "save.sv" && name != "mp_rules.json" && !WorldFiles.Contains(name)) || !names.Add(name))
                         throw new InvalidDataException("Unexpected/duplicate checkpoint path.");
-                    if (entry.Length < 0 || (expanded += entry.Length) > MaxExpanded) throw new InvalidDataException("Expanded checkpoint too large.");
+                    if (entry.Length < 0 || entry.Length > MaxExpanded || (expanded += entry.Length) > MaxExpanded) throw new InvalidDataException("Expanded checkpoint too large.");
                     string path = Path.Combine(stage, name.Replace('/', Path.DirectorySeparatorChar));
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     using (var input = entry.Open())

@@ -7,8 +7,7 @@ namespace Together;
 internal static class SinglePlayerIsolation {
     internal static void Reset() {
         try {
-            Multiplayer.rules = new MultiplayerGameRules();
-            Multiplayer.ApplyGameRules();
+            Multiplayer.RestoreSinglePlayerRules();
         } catch (Exception ex) {
             log.warn("SP-ISOLATION: rule reset warning: " + ex.Message);
         }

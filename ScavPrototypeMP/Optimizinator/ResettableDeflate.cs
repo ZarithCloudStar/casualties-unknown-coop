@@ -11,7 +11,7 @@ namespace KrokV5Optimization;
 internal static class ResettableDeflate
 {
 	private const int ScratchBytes = 8192;
-	private const int MaxOutputBytes = 32 * 1024 * 1024;
+	internal const int MaxOutputBytes = 32 * 1024 * 1024;
 
 	private static readonly byte[] GzipHeader =
 	{
@@ -25,7 +25,18 @@ internal static class ResettableDeflate
 	private static readonly Inflater GzipInflater = new Inflater(true);
 	private static readonly Inflater RawInflater = new Inflater(true);
 	private static readonly Crc32 Crc = new Crc32();
-	private static readonly byte[] Scratch = new byte[ScratchBytes];
+	[ThreadStatic] private static byte[] scratch;
+	private static byte[] Scratch => scratch ??= new byte[ScratchBytes];
+
+	// A disabled/busy pool gets fresh decoder state, never an unbounded stream.
+	internal static byte[] Decode(byte[] compressed, bool gzip)
+	{
+		using var dest = new MemoryStream();
+		var decoder = new Inflater(true);
+		if (!(gzip ? TryInflateGzip(compressed, dest, decoder, new Crc32()) : TryInflateRaw(compressed, dest, decoder)))
+			throw new InvalidDataException("Invalid or oversized compressed payload.");
+		return dest.ToArray();
+	}
 
 	internal static void WriteGzip(byte[] data, int offset, int length, MemoryStream dest)
 	{
@@ -47,8 +58,10 @@ internal static class ResettableDeflate
 		DeflateRaw(RawDeflater, data, offset, length, dest);
 	}
 
-	internal static bool TryInflateGzip(byte[] compressed, MemoryStream dest)
+	internal static bool TryInflateGzip(byte[] compressed, MemoryStream dest, Inflater decoder = null, Crc32 checksum = null)
 	{
+		decoder ??= GzipInflater;
+		checksum ??= Crc;
 		if (compressed == null || compressed.Length < 18)
 			return false;
 		if (!TrySkipGzipHeader(compressed, out int payload))
@@ -56,12 +69,12 @@ internal static class ResettableDeflate
 
 		try
 		{
-			if (!Inflate(GzipInflater, compressed, payload, compressed.Length - payload, dest, out bool fedDummy))
+			if (!Inflate(decoder, compressed, payload, compressed.Length - payload, dest, out bool fedDummy))
 				return false;
-			if (fedDummy || GzipInflater.RemainingInput < 8)
+			if (fedDummy || decoder.RemainingInput != 8)
 				return false;
 
-			int trailer = compressed.Length - GzipInflater.RemainingInput;
+			int trailer = compressed.Length - decoder.RemainingInput;
 			if (trailer < payload || trailer + 8 > compressed.Length)
 				return false;
 
@@ -71,10 +84,10 @@ internal static class ResettableDeflate
 			if (unchecked((uint)length) != size)
 				return false;
 
-			Crc.Reset();
+			checksum.Reset();
 			if (length > 0)
-				Crc.Update(new ArraySegment<byte>(dest.GetBuffer(), 0, length));
-			return unchecked((uint)Crc.Value) == crc;
+				checksum.Update(new ArraySegment<byte>(dest.GetBuffer(), 0, length));
+			return unchecked((uint)checksum.Value) == crc;
 		}
 		catch (Exception)
 		{
@@ -82,18 +95,19 @@ internal static class ResettableDeflate
 		}
 	}
 
-	internal static bool TryInflateRaw(byte[] compressed, MemoryStream dest)
+	internal static bool TryInflateRaw(byte[] compressed, MemoryStream dest, Inflater decoder = null)
 	{
+		decoder ??= RawInflater;
 		if (compressed == null || compressed.Length == 0)
 			return false;
 
 		try
 		{
-			if (!Inflate(RawInflater, compressed, 0, compressed.Length, dest, out bool fedDummy))
+			if (!Inflate(decoder, compressed, 0, compressed.Length, dest, out bool fedDummy))
 				return false;
-			if (!fedDummy && RawInflater.RemainingInput != 0)
+			if (!fedDummy && decoder.RemainingInput != 0)
 				return false;
-			if (fedDummy && RawInflater.RemainingInput > 1)
+			if (fedDummy && decoder.RemainingInput > 1)
 				return false;
 			return true;
 		}
@@ -152,9 +166,9 @@ internal static class ResettableDeflate
 			int n = inflater.Inflate(Scratch, 0, Scratch.Length);
 			if (n > 0)
 			{
-				dest.Write(Scratch, 0, n);
-				if (dest.Length > MaxOutputBytes)
+				if (dest.Length > MaxOutputBytes - n)
 					return false;
+				dest.Write(Scratch, 0, n);
 				spins = 0;
 				continue;
 			}

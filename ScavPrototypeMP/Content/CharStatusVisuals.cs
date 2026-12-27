@@ -81,6 +81,26 @@ PREFAB_ExpTalkText.SetActive(false);
 Vector2 initposc3 = (netbody.GetHeadPos() + Vector2.up * 2);
 for (int i = 0; i < ALL_STATUS_ICONS.Length; i++) {
 Type item = ALL_STATUS_ICONS[i];
+// Voice is optional and a NetBody can acquire its player after Awake.
+if (item != typeof(VoiceStatusIcon)) CreateIcon(item, i, initposc3);
+}
+
+{
+nametag = UnityEngine.Object.Instantiate(PREFAB_ExpTalkText, transform.position, Quaternion.identity);
+nametag.SetActive(true);
+nametag.transform.SetParent(body.transform.parent);
+TextMeshPro tmp = nametag.GetComponent<TextMeshPro>();
+tmp.rectTransform.position += new Vector3(0, 99999);
+tmp.richText = false;
+#if FULLGAME
+// By now the localized fonts are loaded; try to attach a CJK fallback so
+// non-latin player names render instead of boxes.
+if (Util.GameIsFull()) CjkFontFallback.Ensure();
+#endif
+}
+
+}
+void CreateIcon(Type item, int i, Vector2 initposc3) {
 ICharacterStatusIcon icon = (ICharacterStatusIcon)Activator.CreateInstance(item);
 
 GameObject icongo = new GameObject(item.Name);
@@ -109,26 +129,11 @@ log.error(e);
 if (icongo != null) {
 GameObject.Destroy(icongo);
 }
-} finally {
-
 }
 }
 
-{
-nametag = UnityEngine.Object.Instantiate(PREFAB_ExpTalkText, transform.position, Quaternion.identity);
-nametag.SetActive(true);
-nametag.transform.SetParent(body.transform.parent);
-TextMeshPro tmp = nametag.GetComponent<TextMeshPro>();
-tmp.rectTransform.position += new Vector3(0, 99999);
-tmp.richText = false;
-#if FULLGAME
-// By now the localized fonts are loaded; try to attach a CJK fallback so
-// non-latin player names render instead of boxes.
-if (Util.GameIsFull()) CjkFontFallback.Ensure();
-#endif
-}
+bool voiceIconCreated;
 
-}
 void Start() {
 if (plr != null) {
 CharStatusVisuals.TryMakeNametagFancy(nametag.GetComponent<TextMeshPro>(), plr);
@@ -221,7 +226,13 @@ item.icon.SetActive(false);
 }
 } else {
 
-Vector2 headpos = netbody.GetHeadPos();
+var owner = netbody;
+Vector2 headpos = owner.GetHeadPos();
+if (!voiceIconCreated && owner.IsPlayer && Voicechat.VCRULE_enabled &&
+    !(owner.plr.IsLocal ? Voicechat.icon_overhead_hide_self : Voicechat.icon_overhead_hide_others)) {
+    voiceIconCreated = true;
+    CreateIcon(typeof(VoiceStatusIcon), ALL_STATUS_ICONS.Length, headpos + Vector2.up * 2);
+}
 const float cooloffset = 5.5f;
 
 
@@ -234,7 +245,7 @@ if (!item.icon.activeSelf) {
 if (body.alive && item.iconfunc.AppearCondition()) {
 item.icon.SetActive(true);
 total_visible_icons++;
-if (!body.IsBodyLocal()) {
+if (item.iconfunc is not VoiceStatusIcon && !body.IsBodyLocal()) {
 Util.PlayWorldSoundOnScreenIfInRange("miniClick", body_center_pos, 0.07f, 1f, 20);
 }
 } else {
@@ -244,7 +255,7 @@ continue;
 if (item.iconfunc.DisappearCondition()) {
 item.icon.SetActive(false);
 total_visible_icons--;
-if (!body.IsBodyLocal()) {
+if (item.iconfunc is not VoiceStatusIcon && !body.IsBodyLocal()) {
 Util.PlayWorldSoundOnScreenIfInRange("miniClick", body_center_pos, 0.07f, 0.6f, 20);
 }
 
@@ -442,6 +453,32 @@ spr.sprite = CoopModAssets.speechbubbleicon0;
 
 
 
+
+class VoiceStatusIcon : ICharacterStatusIcon {
+    NetBody owner;
+    SpriteRenderer renderer;
+    Sprite sprite;
+    Color color;
+
+    public void Create(CharStatusVisuals visual, SpriteRenderer spr) {
+        owner = visual.netbody;
+        renderer = spr;
+    }
+
+    // The icon loop calls one condition before each visible Update.
+    public bool AppearCondition() {
+        if (owner == null || owner.body == null || !owner.body.alive || !owner.IsPlayer) return false;
+        var output = owner.plr.vc_output;
+        return output != null && output.TryGetVoiceIcon(true, out sprite, out color);
+    }
+
+    public bool DisappearCondition() => !AppearCondition();
+
+    public void Update() {
+        renderer.sprite = sprite;
+        renderer.color = color;
+    }
+}
 
 class KrokoshaMP_CharacterStatusIcon_Trading : ICharacterStatusIcon {
 Body body => visual.body;

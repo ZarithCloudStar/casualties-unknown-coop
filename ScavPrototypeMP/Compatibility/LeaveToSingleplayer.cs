@@ -38,7 +38,7 @@ internal static class LeaveToSingleplayer {
 #if FULLGAME
         if (LoadReconnectLoading.BlocksInput) return;
 #endif
-        if (!Net.IsRunning) return;
+        if (!Net.IsRunning || leaveAfterTransfer || LobbyHostTransfer.HasRequest || LobbyHostTransfer.Busy) return;
         if (Net.IsClient) { DeferFinishLeave(); return; }
 
         // Host: Steam rooms hand hosting to the next teammate without asking
@@ -98,8 +98,10 @@ internal static class LeaveToSingleplayer {
     }
 
     internal static void Tick() {
-        if (!leaveAfterTransfer) return;
-        if (!Net.IsRunning || (!Net.IsHost && !LobbyHostTransfer.HasRequest && !LobbyHostTransfer.Busy))
+        // Switch detaches before the replacement listener is ready. Reset owns
+        // completion (including timeout) while a transfer is outstanding.
+        if (!leaveAfterTransfer || LobbyHostTransfer.HasRequest || LobbyHostTransfer.Busy) return;
+        if (!Net.IsRunning || !Net.IsHost)
             FinishLeave();
     }
 }

@@ -42,12 +42,13 @@ public static class ExtraNet {
     // --- Read ---
 
     public static T GetReflected<T>(this NetDataReader reader) where T : new() {
-        var obj = new T();
+        // SetValue must update the same box for every field of a value type.
+        object obj = new T();
         foreach (FieldInfo field in GetCachedFields(typeof(T))) {
             reader.GetAny(out object value, field.FieldType);
             field.SetValue(obj, value);
         }
-        return obj;
+        return (T)obj;
     }
 
     public static void GetReflected<T>(this NetDataReader reader, out T obj) where T : new() {
@@ -126,7 +127,7 @@ public static class ExtraNetBoolPacked {
     // --- Read ---
 
     public static T GetReflected<T>(NetDataReader reader) where T : new() {
-        var obj = new T();
+        object obj = new T();
         var set = GetCached(typeof(T));
         foreach (var f in set.OtherFields) {
             reader.GetAny(out object value, f.FieldType);
@@ -134,11 +135,11 @@ public static class ExtraNetBoolPacked {
         }
         if (set.BoolFields.Length > 0)
             GetPackedBits(reader, set.BoolFields, obj);
-        return obj;
+        return (T)obj;
     }
 
     public static void GetReflected<T>(NetDataReader reader, out T obj) where T : new() {
-        obj = reader.GetReflected<T>();
+        obj = GetReflected<T>(reader);
     }
 
     public static void GetReflected<T>(NetDataReader reader, T obj, IEnumerable<FieldInfo> fields) {
@@ -191,7 +192,7 @@ public static class ExtraNetBoolPacked {
         int count = boolFields.Length;
         int byteCount = (count + 7) / 8;
         byte[] bits = new byte[byteCount];
-        reader.Get(out bits);
+        reader.GetBytes(bits, byteCount);
 
         for (int i = 0; i < count; i++) {
             bool val = (bits[i / 8] & (1 << (i % 8))) != 0;
@@ -203,7 +204,7 @@ public static class ExtraNetBoolPacked {
         int count = boolFields.Count;
         int byteCount = (count + 7) / 8;
         byte[] bits = new byte[byteCount];
-        reader.Get(out bits);
+        reader.GetBytes(bits, byteCount);
 
         for (int i = 0; i < count; i++) {
             bool val = (bits[i / 8] & (1 << (i % 8))) != 0;

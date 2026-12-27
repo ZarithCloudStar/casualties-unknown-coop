@@ -1,5 +1,7 @@
 #if FULLGAME
 using BepInEx;
+using CasualtiesTogetherUtils;
+using System.Collections;
 using BepInEx.Bootstrap;
 using LiteNetLib;
 using LiteNetLib.Utils;
@@ -63,7 +65,7 @@ internal static class ModSync {
     static int received;
     static string activeSha;
     static string activeRelative;
-    static double downloadStarted;
+    static double downloadStarted, downloadProgress;
     static long sessionBytes;
     static float manifestCacheTime = -100;
     static List<Entry> manifestCache;
@@ -213,7 +215,8 @@ internal static class ModSync {
 
     internal static void Tick() {
         if (active != null && active.State == EntryState.Downloading
-            && Time.realtimeSinceStartupAsDouble - downloadStarted > DownloadTimeout) {
+            && (Time.realtimeSinceStartupAsDouble - downloadProgress > DownloadTimeout ||
+                Time.realtimeSinceStartupAsDouble - downloadStarted > BulkSendWindow.TotalSeconds + DownloadTimeout)) {
             Fail("下载超时。");
         }
     }
@@ -231,7 +234,7 @@ internal static class ModSync {
             received = 0;
             activeSha = null;
             activeRelative = null;
-            downloadStarted = Time.realtimeSinceStartupAsDouble;
+            downloadProgress = downloadStarted = Time.realtimeSinceStartupAsDouble;
             try {
                 var writer = Net.CreateWriter(PortMsgId.SERVER_ModSyncRequest);
                 writer.Put(next.Guid);
@@ -256,29 +259,71 @@ internal static class ModSync {
             var info = new FileInfo(full);
             if (!info.Exists || info.Length <= 0 || info.Length > MaxFileBytes) { SendError(player, "主机文件大小无效。"); return; }
 
-            var bytes = File.ReadAllBytes(full);
-            var sha = Sha256(bytes);
-            var start = Net.CreateWriter(PortMsgId.CLIENT_ModSyncStart);
-            start.Put(entry.Guid);
-            start.Put(bytes.Length);
-            start.Put(sha);
-            start.Put(entry.RelativePath);
-            Net.Server_SendTo(DeliveryMethod.ReliableOrdered, start, player);
-
-            for (int offset = 0; offset < bytes.Length; offset += ChunkSize) {
-                int length = Math.Min(ChunkSize, bytes.Length - offset);
-                var chunk = new byte[length];
-                Buffer.BlockCopy(bytes, offset, chunk, 0, length);
-                var writer = Net.CreateWriter(PortMsgId.CLIENT_ModSyncChunk);
-                writer.Put(entry.Guid);
-                writer.Put(offset);
-                writer.PutBytesWithLength(chunk);
-                Net.Server_SendTo(DeliveryMethod.ReliableOrdered, writer, player);
-            }
-            log.l("[mod-sync] sent " + entry.DisplayName + " (" + bytes.Length + " bytes) to " + player.playerName);
+            if (uploads.Contains(player)) return;
+            uploads.Add(player);
+            try { Util.StartCoroutine(Upload(player, entry, full, Net.ServerEntityManager)); }
+            catch { uploads.Remove(player); throw; }
         } catch (Exception e) {
             log.warn("[mod-sync] host send failed: " + e.Message);
             if (player != null) SendError(player, "主机读取文件失败。");
+        }
+    }
+
+    static readonly HashSet<ScavPlayer> uploads = new();
+
+    static IEnumerator Upload(ScavPlayer player, Entry entry, string path, object owner) {
+        var send = StreamUpload(player, entry, path);
+        try {
+            while (Net.LiveServer && ReferenceEquals(owner, Net.ServerEntityManager) && player != null &&
+                ScavPlayer.TryGetPlayerFromClientId(player.playerId, out var current) && ReferenceEquals(current, player)) {
+                bool more;
+                try { more = send.MoveNext(); }
+                catch (Exception e) {
+                    log.warn("[mod-sync] upload failed: " + e.Message);
+                    SendError(player, "主机发送文件失败或超时。");
+                    yield break;
+                }
+                if (!more) yield break;
+                yield return send.Current;
+            }
+        } finally {
+            uploads.Remove(player);
+            (send as IDisposable)?.Dispose();
+        }
+    }
+
+    static IEnumerator StreamUpload(ScavPlayer player, Entry entry, string path) {
+        using var file = File.OpenRead(path);
+        if (file.Length <= 0 || file.Length > MaxFileBytes || file.Length != entry.Size)
+            throw new IOException("File changed since manifest.");
+        using var hash = SHA256.Create();
+        var sha = BitConverter.ToString(hash.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+        file.Position = 0;
+        var window = new BulkSendWindow(BulkSendWindow.ModBurst);
+        while (!window.Ready(player.playerId)) yield return null;
+        var start = Net.CreateWriter(PortMsgId.CLIENT_ModSyncStart);
+        start.Put(entry.Guid);
+        start.Put((int)file.Length);
+        start.Put(sha);
+        start.Put(entry.RelativePath);
+        Net.Server_SendTo(DeliveryMethod.ReliableOrdered, start, player);
+
+        byte[] chunk = new byte[ChunkSize];
+        while (file.Position < file.Length) {
+            while (!window.Ready(player.playerId)) yield return null;
+            int offset = (int)file.Position;
+            int size = (int)Math.Min(ChunkSize, file.Length - offset);
+            if (chunk.Length != size) chunk = new byte[size];
+            for (int read = 0; read < size;) {
+                int n = file.Read(chunk, read, size - read);
+                if (n == 0) throw new EndOfStreamException();
+                read += n;
+            }
+            var writer = Net.CreateWriter(PortMsgId.CLIENT_ModSyncChunk);
+            writer.Put(entry.Guid);
+            writer.Put(offset);
+            writer.PutBytesWithLength(chunk);
+            Net.Server_SendTo(DeliveryMethod.ReliableOrdered, writer, player);
         }
     }
 
@@ -317,12 +362,14 @@ internal static class ModSync {
             int offset = reader.GetInt();
             var chunk = reader.GetBytesWithLength();
             if (!string.Equals(guid, active.Guid, StringComparison.Ordinal)) return;
-            if (offset < 0 || chunk == null || offset + chunk.Length > buffer.Length) {
+            if (offset != received || chunk == null || chunk.Length == 0 || chunk.Length > ChunkSize ||
+                chunk.Length > buffer.Length - offset) {
                 Fail("下载分块超出范围。");
                 return;
             }
             Buffer.BlockCopy(chunk, 0, buffer, offset, chunk.Length);
-            received = Math.Max(received, offset + chunk.Length);
+            received += chunk.Length;
+            downloadProgress = Time.realtimeSinceStartupAsDouble;
             active.Progress = buffer.Length == 0 ? 0f : received / (float)buffer.Length;
             if (received >= buffer.Length) Complete();
         } catch (Exception e) {

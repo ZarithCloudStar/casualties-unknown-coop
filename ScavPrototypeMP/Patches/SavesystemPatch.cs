@@ -14,6 +14,18 @@ namespace Together;
 
 
 
+// Includes calls from the native multiplayer loader. Preserve the game's
+// ASCII default and BOM detection after bounding the expanded bytes.
+[HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.Unzip))]
+internal static class BoundedSaveReader {
+    static bool Prefix(byte[] __0, ref string __result) {
+        using var stream = new MemoryStream(Util.Decompress(__0), false);
+        using var reader = new StreamReader(stream, System.Text.Encoding.ASCII);
+        __result = reader.ReadToEnd();
+        return false;
+    }
+}
+
 [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.HasSave))]
 public static class SaveSystem_HasSave_MultiplayerPatch {
 
@@ -67,9 +79,34 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
             yield return instruction;
         }
     }
-    static void WriteBody(string official, byte[] bytes) {
-        File.WriteAllBytes(Net.IsRunning ? Path.Combine(SavesystemPatch.savedatapathreplacement, "save.sv") : official, bytes);
+    internal static void CheckTarget(string folder) {
+        if (!Net.LiveServer || string.IsNullOrWhiteSpace(folder))
+            throw new InvalidOperationException("Missing live server checkpoint target.");
+        string root = Path.GetFullPath(SavesystemPatch.mpsavefolder).TrimEnd(Path.DirectorySeparatorChar);
+        string target = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+        if (!string.Equals(Path.GetDirectoryName(target), root, StringComparison.Ordinal))
+            throw new IOException("Checkpoint must be a player directory in the current multiplayer save.");
     }
+
+    static void WriteBody(string official, byte[] bytes) {
+        if (!force && !Net.IsRunning) {
+            File.WriteAllBytes(official, bytes);
+            return;
+        }
+        string folder = SavesystemPatch.savedatapathreplacement;
+        if (force) {
+            CheckTarget(folder);
+            if (folder != forcedFolder || forcedBytes != null)
+                throw new IOException("Checkpoint target changed or duplicate native write.");
+            forcedBytes = bytes;
+        } else {
+            if (!Net.LiveServer || folder != SavesystemPatch.mpsavefolder)
+                throw new IOException("Missing multiplayer root save target.");
+            PlayerCheckpoint.CommitBody(folder, bytes, PlayerCamera.main.body, null);
+        }
+    }
+    static string forcedFolder;
+    static byte[] forcedBytes;
     static bool force = false;
     static bool wrote;
     internal static bool NativeWriter => wrote;
@@ -79,15 +116,22 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
     internal static bool CapturingCheckpoint;
 
     // checkpoint writes one body into a folder that is already selected. the wipe prefix must not run.
-    internal static void WriteForced(Body body) {
+    internal static byte[] WriteForced(Body body) {
+        CheckTarget(SavesystemPatch.savedatapathreplacement);
+        if (force || body == null || PlayerCamera.main == null)
+            throw new InvalidOperationException("Invalid or nested player checkpoint.");
         var camera = PlayerCamera.main;
         Body previous = camera != null ? camera.body : null;
         force = true;
+        forcedFolder = SavesystemPatch.savedatapathreplacement;
         try {
-            if (camera != null)
-                camera.body = body;
+            camera.body = body;
             SaveSystem.SaveGame();
+            CheckTarget(forcedFolder);
+            return forcedBytes ?? throw new IOException("Native writer did not produce a player checkpoint.");
         } finally {
+            forcedFolder = null;
+            forcedBytes = null;
             force = false;
             if (camera != null)
                 camera.body = previous;
@@ -158,13 +202,8 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
                                     log.error($"SaveGame_MultiplayerPatch: PREPARING TO SAVE {bodyplr.Value.ToString()}:\n{e.ToString()}");
                                 }
 
-                                if (!Directory.Exists(SavesystemPatch.savedatapathreplacement)) {
-                                    Directory.CreateDirectory(SavesystemPatch.savedatapathreplacement);
-                                }
-
-                                force = true;
-                                PlayerCamera.main.body = bodyplr.Key;
-                                SaveSystem.SaveGame();
+                                var folder = SavesystemPatch.savedatapathreplacement;
+                                PlayerCheckpoint.CommitBody(folder, WriteForced(bodyplr.Key), bodyplr.Key, null);
                             } catch (Exception e) {
                                 log.error($"SaveGame_MultiplayerPatch: SAVING {bodyplr.Value.ToString()}:\n{e.ToString()}");
                             }
@@ -202,7 +241,7 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
                         var poses = PlayerPlacementCheckpoint.Capture();
                         dict["PLRPOS"] = poses.ToDictionary(p => p.Key, p => (p.Value.x, p.Value.y));
                         dict["PLRPOSE"] = poses;
-                        if (midlevel) dict[TpDoors.SaveKey] = TpDoors.Capture();
+                        PlayerCheckpoint.CaptureLayerState(dict, midlevel);
                         var recipeIntel = RecipeProgress.CaptureForSave();
                         if (recipeIntel != null) dict["RECIPES"] = recipeIntel;
 #endif
@@ -260,17 +299,7 @@ public static class SaveSystem_SaveGame_MultiplayerPatch {
         return true;
     }
 
-    // stock save writes the shared recipe table. the payout list is per player, so it rides along after.
-    static void Postfix() {
-        if (!wrote || PlayerCamera.main == null || PlayerCamera.main.body == null)
-            return;
-        if (!PlayerCamera.main.body.TryGetNetBody(out NetBody nb) || nb == null || !nb.IsPlayer)
-            return;
-        PlayerCheckpoint.StampCrafted(SavesystemPatch.savedatapathreplacement, nb);
-#if FULLGAME
-        EndingFlow.StampSave(SavesystemPatch.savedatapathreplacement, PlayerCamera.main.body);
-#endif
-    }
+
 }
 
 [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.TryLoadGame))]
@@ -671,7 +700,7 @@ public static class SavesystemPatch {
     internal static void RefreshMainMenuSavePreview() {
         var menu = PreRunScript.instance;
         if (menu != null && menu.loadButton != null)
-            menu.loadButton.interactable = !Net.IsRunning || HasMultiplayerSaveFile();
+            menu.loadButton.interactable = !Net.IsRunning || (Net.IsServer && HasMultiplayerSaveFile());
     }
 
     internal static string GetTheOnePersistentDataPathWithSaveFile() {

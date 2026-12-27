@@ -121,21 +121,22 @@ public sealed class ScavEntityTypesMap : EntityTypesMap {
     }
 
     internal static void ReceiveLesBytes(byte[] bytes) {
-        var manager = Net.ClientEntityManager;
-        if (manager == null || bytes.Length < 2) return;
+        var session = Net.ClientLes;
+        if (session == null) return;
+        var manager = session.Manager;
 #if FULLGAME
         if (ReferenceEquals(rejectedClientManager, manager)) return;
-        DeserializeResult result;
-        try { result = manager.Deserialize(bytes); }
+        DeserializeResult? result;
+        try { result = session.Receive(bytes); }
         catch (InvalidLesStateException ex) {
             rejectedClientManager = manager;
             log.warn($"[LES receive] rejected state {ex.Message} packetBytes={bytes.Length} serverTick={manager.ServerTick} entities={manager.EntitiesCount}; reconnect required");
             return;
         }
 #else
-        var result = manager.Deserialize(bytes);
+        var result = session.Receive(bytes);
 #endif
-        if (result != DeserializeResult.Done && Time.realtimeSinceStartup >= nextLesDiagnostic) {
+        if (result.HasValue && result != DeserializeResult.Done && Time.realtimeSinceStartup >= nextLesDiagnostic) {
             nextLesDiagnostic = Time.realtimeSinceStartup + 2f;
             log.warn($"[LES receive] result={result} bytes={bytes.Length} tick={manager.ServerTick} entities={manager.EntitiesCount} loading={SharedMain.LocalWorldIsGenerating} body={ScavPlayer.LocalPlayer?.body != null}");
         }

@@ -108,7 +108,7 @@ internal sealed class LegacyMigration {
                 data["destination"] = ChangeExtension(target, ".sv");
                 string temp = Combine(store.State, Guid.NewGuid().ToString("N"));
                 Json(temp, data);
-                File.Replace(temp, manifest, temp + ".original.json");
+                AtomicCheckpoint.Replace(temp, manifest, temp + ".original.json");
             }
         }
         string anchor = ChangeExtension(source, ".sv");

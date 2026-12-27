@@ -102,10 +102,7 @@ internal sealed class PlayerProfilePanel {
         bool manual = canTrust && TrustList.Entries.TryGetValue(identity, out level);
         string source = manual ? "manual" : "default_source";
         if (canTrust && !manual && Net.IsRunningSteam && player.SteamId != 0) {
-            if (Flag("TrustPrivilegedKnownPersons") && KnownPersons.IsSteamUserPrivileged(player.SteamId)) {
-                source = "known_person";
-                level = TrustLevel.Trusted;
-            } else if (Flag("TrustSteamFriends") && KSteam.Loaded &&
+            if (Flag("TrustSteamFriends") && KSteam.Loaded &&
                 SteamFriends.HasFriend(new CSteamID(player.SteamId), EFriendFlags.k_EFriendFlagImmediate)) {
                 source = "steam_friend";
                 level = TrustLevel.Trusted;
